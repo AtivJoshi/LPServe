@@ -3,6 +3,9 @@
 Use the sections relevant to the task alongside the [agent rules](../AGENTS.md)
 and [project guide](../PROJECT_GUIDE.md).
 
+For choosing context and writing briefs in ChatGPT, see the optional
+[ChatGPT task reference](chatgpt_tasks.md).
+
 ## Implementation and validation
 
 - Implementation prompts specify the objective, supported behavior, invariants,
