@@ -1,5 +1,11 @@
-.PHONY: help lint lint/flake8 lint/black lint/isort format format/black format/autopep8 format/isort
+.PHONY: help lint lint/flake8 lint/black lint/isort format format/black format/autopep8 format/isort test-cpu
 .DEFAULT_GOAL := help
+PYTHON ?= python
+
+test-cpu: ## check LPServe syntax and run CPU tests in separate processes
+	$(PYTHON) -m compileall -q lp_relaxation_scheduler.py lpserve_state_mapping.py \
+		lpserve_plan_execution.py scripts tests
+	$(PYTHON) scripts/run_cpu_tests.py
 
 lint/flake8: ## check style with flake8
 	flake8 sarathi
