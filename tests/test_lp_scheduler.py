@@ -1044,7 +1044,7 @@ class LiveDecodePreemptionTest(unittest.TestCase):
     MAX_TOKENS = {A: 2, B: 1}
     # Distinct synthetic decode tokens in completion order. Every prefill
     # entry samples PREFILL_SAMPLE, which native completion must discard.
-    DECODE_TOKENS = {A: [101, 102, 103], B: [201]}
+    DECODE_TOKENS = {A: [101, 102], B: [201]}
     PREFILL_SAMPLE = 900
     # Each nonempty step: emitted preempted IDs, emitted (seq_id, chunk), and
     # (prompt tokens processed, output token IDs) per unfinished request
@@ -1059,7 +1059,6 @@ class LiveDecodePreemptionTest(unittest.TestCase):
         ([], [(B, 0)], {A: (0, [])}),
         ([], [(A, 4)], {A: (4, [])}),
         ([], [(A, 2)], {A: (6, [])}),
-        ([], [(A, 0)], {A: (6, [102])}),
         ([], [(A, 0)], {}),
     ]
     BOUNDARY_STEP = 3
@@ -1287,24 +1286,25 @@ class LiveDecodePreemptionTest(unittest.TestCase):
         self.assertEqual(worker_a.get_status(), SequenceStatus.FINISHED_LENGTH_CAPPED)
         self.assertEqual(
             [(s, k) for s, k, _ in decode_events],
-            [(2, A), (6, B), (9, A), (10, A)],
+            [(2, A), (6, B), (9, A)],
         )
         self.assertEqual(pending, {A: [], B: []})
         self.assertEqual(b.prompt_token_ids, self.PROMPT_B)
         self.assertEqual(b.output_token_ids, [201])
 
         # A's cumulative history comes from its completed decode events:
-        # the first token before the reset, then two after recomputation.
+        # the first token before the reset, then one after recomputation.
         # The native final state keeps the first token in the expanded prompt
-        # and only the post-reset tokens as output IDs. Three tokens for a
-        # 2-token cap is the inherited generation-limit behavior (16.1).
+        # and only the post-reset tokens as output IDs. The stop rule counts
+        # outputs across recomputation (approved 2026-11-29), so A stops at
+        # its 2-token cap; before that change it produced 3 (16.1).
         history = [t for _, k, t in decode_events if k == A]
-        self.assertEqual(history, [101, 102, 103])
+        self.assertEqual(history, [101, 102])
         self.assertEqual(first_epoch_outputs, [101])
         self.assertEqual(a.prompt_token_ids, self.PROMPT_A + [101])
-        self.assertEqual(a.output_token_ids, [102, 103])
+        self.assertEqual(a.output_token_ids, [102])
         self.assertEqual(first_epoch_outputs + a.output_token_ids, history)
-        self.assertEqual(len(history), self.MAX_TOKENS[A] + 1)
+        self.assertEqual(len(history), self.MAX_TOKENS[A])
 
         # Final release in both managers and empty ownership.
         self.assertEqual((scheduler.waiting, scheduler.running), ([], []))

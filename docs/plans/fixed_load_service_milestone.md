@@ -65,8 +65,10 @@ Provisional inputs for this study only. D-01–D-04 stay OPEN.
 - **Controls.** Use the existing timed coefficient with forecast 0, so
   `boost = 1 + clamp(elapsed / target, 0, 2)`. Decode reward is
   `rho * boost` and prompt-token reward is `boost / K`. Report `rho * K`,
-  the number of prompt tokens one decode is worth. Analysis, not yet
-  measured: with `rho = 1` and these limits, LP should behave like Sarathi.
+  the number of prompt tokens one decode is worth. With `rho = 1` and
+  these limits, decodes always win. Prompt order is oldest-first only with
+  the boost on; with the boost off it is a solver tie (see "Tie-breaking
+  check").
 - **Workload.** About 256 Poisson arrivals. Prompts are uniform in 64–768
   tokens and outputs in 16–128, with real TinyLlama weights on one A16,
   greedy decoding and `ignore_eos`. Each workload is saved and hashed.
@@ -221,6 +223,55 @@ failed or hit the 10 s limit. Median planning time was 1.07 ms for PH1 and
 0.86 ms for the exact ILP with full cache, and 1.36 ms and 1.60 ms with
 tight cache. This is timing evidence for the OPEN live-ILP decision, from
 small states only.
+
+**Tie-breaking check (offline, 2026-11-29).** The 14 saved boost-on
+evaluation states were re-solved with PH1 and the boost removed. 9 plans
+were unchanged. 5 gave the prompt budget to different requests, with the
+same decode count. With the boost off, every prompt token has the same
+reward, so the order comes from the solver vertex and extraction, not
+arrival. In 2 of the 5, it finished short prompts that boost-on skipped.
+Hypothesis, not yet tested on whole runs: this non-FCFS tie-breaking
+explains why the boost did worse, why LP beat delayed Sarathi, and LP's
+longer slow tail.
+
+## Eviction study (approved 2026-11-29)
+
+Question: under memory pressure that forces evictions, how do Sarathi and
+LP compare on TTFT, gaps, evictions, recomputed work, and resume time, when
+both do the same amount of work?
+
+1. **Shared stop rule (prerequisite, needs approval).** `Sequence.check_stop`
+   compares `len(output_token_ids)` with `max_tokens`, and
+   `reset_for_recompute` empties that list, so evicted requests generate
+   extra tokens (D-22). The proposal is to compare the cumulative
+   `state.num_output_tokens` instead: one line in
+   `sarathi/core/datatypes/sequence.py`, for every scheduler. Merged
+   outputs stay in the prompt, and the D-22 output-representation question
+   stays OPEN. Check with a CPU test that evicted requests stop at
+   `max_tokens` under both schedulers, plus the full CPU suite.
+2. **LP eviction penalty (P07 family, provisional input).**
+   `gamma_i = gamma_0 + kappa * L_i`. `L_i` is the computed tokens lost by
+   evicting `i`: prompt tokens processed for a partial prefill, and
+   `prompt_len + max(output_len - 1, 0)` for a decode. Use `gamma_0 = 1` and
+   `kappa = 1/256` (the largest prompt-token reward with the boost off), so
+   evicting and later rebuilding never earns net reward. This is a driver
+   coefficient function, with no production change.
+3. **Arms.** Sarathi, tuned LP (`gamma = 1`, `kappa = 0`), and tuned LP with
+   the penalty.
+4. **Runs.** Frozen settings, seeds 101–103 (nothing is tuned on them). Cache
+   at 80% and 60% of Sarathi's seed-101 full-cache peak of 862 blocks, that
+   is 690 and 517 blocks. 18 runs.
+5. **Gates and measures.** Zero output-count mismatches, and all failures
+   and unfinished work reported. Measure service, evictions after output,
+   recomputed prompt tokens, time from eviction to readmission and to the
+   next token, and the context size of each victim.
+6. **Hypotheses.**
+   - LP evicts larger contexts than Sarathi's newest-first rule does.
+   - Repeated evictions come from rebuild work earning reward; `kappa`
+     should remove these.
+   - Slow resumption comes from LP lacking Sarathi's rule of blocking the
+     queue until the evicted request fits; the penalty does not change this.
+     Such a rule would be a formulation change and is out of scope.
 
 ## Stopping point
 

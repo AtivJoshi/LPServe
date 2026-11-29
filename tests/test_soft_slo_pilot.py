@@ -440,7 +440,9 @@ class LiveCpuTest(unittest.TestCase):
         work = analysis["work"][clock["name"]]
         self.assertEqual(work["preemptions"], 1)
         self.assertGreater(work["repeated_prefill_tokens"], 0)
-        self.assertGreater(work["extra_outputs"], 0)  # inherited overgeneration
+        # The stop rule counts outputs across recomputation (approved
+        # 2026-11-29); the pilot's 2026-11-03 evidence predates it.
+        self.assertEqual(work["extra_outputs"], 0)
 
     def test_pressure_control_fits_without_preemption(self):
         _, (trials, analyses, _) = self._session(

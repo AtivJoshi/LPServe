@@ -560,7 +560,7 @@ class MemoryPressureReplayTest(unittest.TestCase):
         self.assertEqual(outcome, driver.DRAINED)
         d = trace["decisions"]
         self.assertEqual([_emitted(x)["preempted_seq_ids"] for x in d],
-                         [[], [], [3, 2], [], [], [], [], []])
+                         [[], [], [3, 2], [], [], [], []])
         self.assertEqual([_emitted(x)["scheduled"] for x in d][:5], [
             [[i, 16] for i in range(4)], [[i, 0] for i in range(4)],
             [[0, 0], [1, 0]], [[0, 0], [1, 0]], [[2, 17], [3, 17]]])
@@ -592,8 +592,10 @@ class MemoryPressureReplayTest(unittest.TestCase):
                               seq["prompt_tokens_processed"], seq["logical_blocks"]),
                              (17, [], 0, 2))
             self.assertEqual(seq["prompt_token_ids"][16], 200 + sid)
-        self.assertEqual(_pair(trace, "generated_token_events"), (3, 3, 4, 4))
-        self.assertEqual(_pair(trace, "overgeneration"), (0, 0, 1, 1))
+        # The stop rule counts outputs across recomputation (approved
+        # 2026-11-29); restarted requests no longer overgenerate.
+        self.assertEqual(_pair(trace, "generated_token_events"), (3, 3, 3, 3))
+        self.assertEqual(_pair(trace, "overgeneration"), (0, 0, 0, 0))
         self.assertEqual(_pair(trace, "generated_tokens_moved_to_context"),
                          (0, 0, 1, 1))
         self.assertEqual(_pair(trace, "prefill_tokens_replayed"), (0, 0, 16, 16))

@@ -71,9 +71,9 @@ with the before/after state. The case's decision bound limits the
 observation: work still unfinished at the bound is reported as
 ``bounded_unfinished``, not forced to finish. A scheduler, mapping, solver,
 execution, worker, or check error is a ``failure``. Generated-token events count emitted decode entries
-cumulatively; the native output counter resets on recomputation, so a
-restarted request can produce more events than ``max_tokens`` (inherited,
-reported as overgeneration). Executed prefill tokens are split into
+cumulatively. Before 2026-11-29 the native stop counter reset on
+recomputation, so a restarted request could produce more events than
+``max_tokens``; any excess is still reported as overgeneration. Executed prefill tokens are split into
 first-time original-prompt positions, replayed positions, and positions of
 generated tokens moved into the prompt (expanded context).
 
@@ -941,11 +941,14 @@ def check_execution(tag, before, record, victims, layout, resident_limit, c):
     for key, seq in before["seqs"].items():
         sid = int(key)
         if sid in finished:
-            # Native completion: the counter (reset by recomputation)
-            # reaches max_tokens with this step's actual sampled token.
+            # Native completion: all outputs, including those merged into
+            # the prompt by recomputation, reach max_tokens with this step's
+            # sampled token (D-22 stop count, approved 2026-11-29).
             out = outputs[sid]
+            merged = (len(seq["prompt_token_ids"])
+                      - len(c["prompts"][c["names"][sid]]))
             check(chunks.get(sid) == 0 and out["finish_reason"] == "length"
-                  and len(seq["output_token_ids"]) + 1
+                  and len(seq["output_token_ids"]) + merged + 1
                   == max_tokens(c, c["names"][sid])
                   and out["token_ids"] == seq["output_token_ids"] + [sampled[sid]]
                   and out["prompt_token_ids"] == seq["prompt_token_ids"]
@@ -993,9 +996,9 @@ def check_execution(tag, before, record, victims, layout, resident_limit, c):
 def _accounting(c):
     """Driver-side cumulative accounting (no production history ledger).
 
-    ``generated_token_events`` counts emitted decodes cumulatively; the
-    native output counter resets on recomputation, so ``overgeneration`` is
-    events minus ``max_tokens`` at completion. ``discarded_prompt_tokens`` is
+    ``generated_token_events`` counts emitted decodes cumulatively;
+    ``overgeneration`` is events minus ``max_tokens`` at completion (zero
+    since the stop rule counts outputs across recomputation, 2026-11-29). ``discarded_prompt_tokens`` is
     prompt progress lost at preemption and ``generated_tokens_moved_to_context``
     the outputs a victim had. Executed prefill tokens are split by prompt
     position: ``first_time`` (original prompt, never prefilled before),

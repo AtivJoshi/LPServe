@@ -7,6 +7,7 @@ No model, Ray worker, or GPU is used. CPU latencies are synthetic.
 
 import functools
 import json
+from dataclasses import replace as dataclass_replace
 import sys
 import tempfile
 import unittest
@@ -126,6 +127,23 @@ class ConfigTest(unittest.TestCase):
         with self.assertRaises(CheckFailure):
             fls.policy_config("sarathi", chunk_size=64, max_num_seqs=8,
                               boost=False)
+        with self.assertRaises(CheckFailure):
+            fls.policy_config("sarathi", chunk_size=64, max_num_seqs=8,
+                              discard_penalty_per_token=0.01)
+        with self.assertRaises(CheckFailure):
+            fls.policy_config("lp", chunk_size=64, max_num_seqs=8,
+                              prompt_tokens_per_decode=64,
+                              discard_penalty_per_token=-0.01)
+
+    def test_discard_penalty_is_recorded(self):
+        lp = fls.policy_config("lp", chunk_size=256, max_num_seqs=64,
+                               prompt_tokens_per_decode=256,
+                               discard_penalty_per_token=1 / 256)
+        self.assertEqual((lp["preemption_penalty"],
+                          lp["discard_penalty_per_token"]), (1.0, 1 / 256))
+        self.assertEqual(fls.policy_config(
+            "lp", chunk_size=256, max_num_seqs=64,
+            prompt_tokens_per_decode=256)["discard_penalty_per_token"], 0.0)
 
     def test_native_engine_configs_carry_the_matched_limits(self):
         from sarathi.config import LPSchedulerConfig, SarathiSchedulerConfig
@@ -178,6 +196,40 @@ class UtilityTest(unittest.TestCase):
             self._policy(timing, q=0.5, k=32, boost=False))
         self.assertAlmostEqual(out[0].decode_utility, 0.5 / 32)
         self.assertAlmostEqual(out[1].prefill_token_utility, 1 / 32)
+
+    def test_discard_penalty_prices_lost_context(self):
+        # Decode resident: 32-token prompt and 3 outputs, the latest not yet
+        # fed back, so L = 32 + 2. Partial prefill with 20 of 32 processed:
+        # L = 20. A waiting request is not a victim: penalty 0.
+        decode = _resident(0, remaining=0, output_len=3)
+        prefill = _resident(1, remaining=12, output_len=0)
+        waiting = dataclass_replace(
+            _resident(2, remaining=32, output_len=0),
+            ownership=lsm.OWNERSHIP_WAITING, status="WAITING",
+            preemption_eligible=False, prompt_tokens_processed=0,
+            physical_block_count=0)
+        self.assertEqual([fls.discarded_tokens(r)
+                          for r in (decode, prefill)], [34, 20])
+        timing = {i: _timing(i, ttft=0.1, tbt=0.04,
+                             last_visible=(0.0 if i == 0 else None))
+                  for i in range(3)}
+        kappa = 1 / 32
+        for boost in (True, False):
+            policy = functools.partial(
+                fls.fixed_load_utility, timing=timing, b_max=32, c_max=32,
+                decode_weight=1.0, boost=boost,
+                discard_penalty_per_token=kappa)
+            captured = lsm.CapturedState(
+                snapshot_id="t", snapshot_time=0.02, scheduler_iteration_id=0,
+                num_pipeline_stages=1, num_running_batches=0,
+                resident_count=2, resident_limit=4, max_model_len=64,
+                block_size=16, total_blocks=32, free_physical_blocks=20,
+                watermark_blocks=0, requests=(decode, prefill, waiting),
+                running_order=(0, 1), arrived_waiting_order=(2,))
+            out = lsm.construct_coefficients(captured, policy)
+            self.assertAlmostEqual(out[0].preemption_penalty, 1 + 34 * kappa)
+            self.assertAlmostEqual(out[1].preemption_penalty, 1 + 20 * kappa)
+            self.assertEqual(out[2].preemption_penalty, 0.0)
 
     def test_decode_value_decides_a_full_budget(self):
         """Budget 4: one decode plus 3 prompt tokens, or 4 prompt tokens.
@@ -340,7 +392,35 @@ class LiveCpuTest(unittest.TestCase):
         self.assertEqual(m["total_blocks"], 12)
         self.assertEqual(m["never_resumed"], 0)
         self.assertIsNotNone(m["resume_to_next_token_seconds"])
-        self.assertIsInstance(m["output_count_mismatches"], list)
+        self.assertIsNotNone(m["preemption_to_readmission_seconds"])
+        # Victims had their 30-token prompt plus some outputs.
+        self.assertGreater(m["victim_context_tokens"]["median"], 30)
+        # Shared stop rule: evicted requests stop at max_tokens.
+        self.assertEqual(m["output_count_mismatches"], [])
+        self.assertEqual(len(run["clock"].events), 4 * 40)
+
+    def test_discard_penalty_reduces_lp_evictions_under_pressure(self):
+        workload = fls.make_workload(seed=1, num_requests=4, interval=0.0,
+                                     prompt_range=(30, 30),
+                                     output_range=(40, 40))
+        results = {}
+        for kappa in (0.0, 1 / 32):
+            config = fls.policy_config(
+                "lp", chunk_size=32, max_num_seqs=8,
+                prompt_tokens_per_decode=32, discard_penalty_per_token=kappa)
+            engine = fls.build_cpu_engine(config, 12)
+            run = fls.run_workload(engine, config, workload, (0.05, 0.02),
+                                   label=f"k{kappa}", drain_seconds=10.0)
+            self.assertIsNone(run["failure"])
+            a = fls.analyze_run(run, config)
+            m = a["memory_and_pressure"]
+            self.assertEqual((a["stop_reason"], a["finished"]), ("drained", 4))
+            self.assertEqual(m["output_count_mismatches"], [])
+            results[kappa] = m
+        self.assertLessEqual(results[1 / 32]["preemptions"],
+                             results[0.0]["preemptions"])
+        self.assertLessEqual(results[1 / 32]["repeated_prefill_tokens"],
+                             results[0.0]["repeated_prefill_tokens"])
 
     def test_ample_cache_reports_no_pressure(self):
         workload = fls.make_workload(seed=7, **SMALL)

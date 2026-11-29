@@ -572,12 +572,14 @@ class NativeReplayTest(unittest.TestCase):
                          {2: 2, 3: 2})
         for now in (15.0, 16.0, 17.0):
             step(now)
-        # Inherited recomputation counter: the output counter restarted, so
-        # each restarted request produced 1 + 3 generated-token events
-        # against max_tokens 3.
+        # The stop rule counts all outputs across recomputation (approved
+        # 2026-11-29): each restarted request produced 1 token before
+        # eviction and 2 after, 3 in all against max_tokens 3. Before the
+        # change it produced 1 + 3 (inherited D-22 overgeneration).
         for i in (2, 3):
             self.assertTrue(seqs[i].is_finished())
-            self.assertEqual((generated[i], seqs[i].get_output_len()), (4, 3))
+            self.assertEqual((generated[i], seqs[i].get_output_len()), (3, 2))
+            self.assertEqual(seqs[i].state.num_output_tokens, 3)
         self.assertEqual((generated[0], generated[1]), (3, 3))
 
 

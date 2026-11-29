@@ -172,7 +172,7 @@ class PlannedCaseTest(unittest.TestCase):
     def test_preemption_case_through_native_cpu_replay(self):
         runtime, trace = _run("preemption")
         decisions = trace["decisions"]
-        self.assertEqual(len(decisions), 8)
+        self.assertEqual(len(decisions), 7)
         # Prefills fill the pool; zero-demand decodes run with 0 free.
         self.assertEqual(decisions[0]["after"]["free_blocks"], 0)
         self.assertEqual(
@@ -196,14 +196,15 @@ class PlannedCaseTest(unittest.TestCase):
                          "admission_memory")
         self.assertEqual(decisions[4]["schedules"][0]["outputs"]["scheduled"],
                          [[2, 17], [3, 17]])
-        # Inherited counter reset: 4 generated-token events for max_tokens 3.
+        # The stop rule counts outputs across recomputation: 3 events each
+        # (before 2026-11-29, restarted requests produced 4).
         self.assertEqual(trace["token_events"],
-                         {"0": 3, "1": 3, "2": 4, "3": 4})
+                         {"0": 3, "1": 3, "2": 3, "3": 3})
         final = [o for d in decisions for o in d["request_outputs"]
                  if o["finished"]]
         self.assertEqual([(o["seq_id"], len(o["token_ids"]),
                            len(o["prompt_token_ids"])) for o in final],
-                         [(0, 3, 16), (1, 3, 16), (2, 3, 17), (3, 3, 17)])
+                         [(0, 3, 16), (1, 3, 16), (2, 2, 17), (3, 2, 17)])
         # Physical IDs are recorded for both managers, not required equal.
         self.assertIn("free_block_ids", boundary["worker_after"])
         self.assertEqual(trace["idle"]["after"]["free_blocks"], 4)
@@ -346,7 +347,7 @@ class EvidenceTest(unittest.TestCase):
                            expected_decisions=driver.CASES["preemption"]["decisions"])
             driver.write_artifacts(Path(tmp), summary, trace)
             loaded = json.loads((Path(tmp) / "decision_trace.json").read_text())
-            self.assertEqual(len(loaded["decisions"]), 8)
+            self.assertEqual(len(loaded["decisions"]), 7)
             self.assertEqual(loaded["decisions"][2]["proposals"][0]["victims"],
                              [3, 2])
             self.assertTrue(json.loads(
