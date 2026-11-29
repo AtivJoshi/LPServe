@@ -90,6 +90,37 @@ Provisional inputs for this study only. D-01–D-04 stay OPEN.
   the batch that finishes a prompt, so TTFT includes one extra batch
   compared with upstream Sarathi.
 
+## Calibration data (2026-11-29)
+
+Unity job 2393370 at `33c77ea`, one A16 on `gpu048`, 15 runs, all exit 0 with
+no preemptions. Evidence is on Unity under
+`benchmark_output/unity-jobs/20261129T042359Z/`. Observed, seed 1:
+
+- Isolated 416-token prompt TTFT: Sarathi 111.9 ms (chunk 256) and
+  105.3 ms (512). LP at `rho = 1` was 117.4 and 109.4 ms, scheduling
+  about 1.4 ms per batch.
+- Sarathi sweep: chunk 256 at 8 req/s has 43% full and mixed batches,
+  stable TTFT across arrival quarters, median TTFT 275 ms, and gap p99
+  57 ms. At 12 req/s and above, TTFT grows through the run for both
+  chunk sizes. Chunk 512 at 8 req/s has median TTFT 382 ms and gap p99
+  121 ms. The median full-budget batch at chunk 256 and 8 req/s is 52.2 ms.
+- LP path check (`rho = 1`, chunk 256, 8 req/s, placeholder targets, one
+  run): median TTFT 428 ms, gap p99 65 ms, scheduling 4.7 ms per batch
+  median (10% of wall time). Planning outside the solver took longer than
+  the solver itself (1.8 ms).
+
+**Frozen 2026-11-29.** Chunk 256, 8 req/s, first-token target 336 ms
+(3 × 111.9), and gap target 104 ms (2 × 52.2). With these targets, Sarathi
+misses 37% of first tokens and 0.1% of gaps on calibration. Agreed rule
+details:
+
+- Choose the chunk size that is better on both Sarathi's median TTFT and its
+  gap p99 at the chosen rate. This avoids the circularity of a target that
+  depends on the chunk size.
+- A qualifying rate must also show no TTFT growth across arrival quarters.
+- The 5–50% band applies to first-token misses only. Sarathi keeps gaps
+  near one batch, so a gap miss here roughly means a skipped decode.
+
 ## Stopping point
 
 Stop after reporting the fixed-load comparison, paired planning timings, and
