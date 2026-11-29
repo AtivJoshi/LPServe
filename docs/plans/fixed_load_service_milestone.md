@@ -240,15 +240,15 @@ Question: under memory pressure that forces evictions, how do Sarathi and
 LP compare on TTFT, gaps, evictions, recomputed work, and resume time, when
 both do the same amount of work?
 
-1. **Shared stop rule (prerequisite, needs approval).** `Sequence.check_stop`
-   compares `len(output_token_ids)` with `max_tokens`, and
-   `reset_for_recompute` empties that list, so evicted requests generate
-   extra tokens (D-22). The proposal is to compare the cumulative
-   `state.num_output_tokens` instead: one line in
+1. **Shared stop rule (implemented at `8bbbecd`).** `Sequence.check_stop`
+   compared `len(output_token_ids)` with `max_tokens`, and
+   `reset_for_recompute` empties that list, so evicted requests generated
+   extra tokens (D-22). It now compares the cumulative
+   `state.num_output_tokens`: one line in
    `sarathi/core/datatypes/sequence.py`, for every scheduler. Merged
    outputs stay in the prompt, and the D-22 output-representation question
-   stays OPEN. Check with a CPU test that evicted requests stop at
-   `max_tokens` under both schedulers, plus the full CPU suite.
+   stays OPEN. Tests and reference drivers that encoded the old
+   overgeneration were updated.
 2. **LP eviction penalty (P07 family, provisional input).**
    `gamma_i = gamma_0 + kappa * L_i`. `L_i` is the computed tokens lost by
    evicting `i`: prompt tokens processed for a partial prefill, and
@@ -272,6 +272,42 @@ both do the same amount of work?
    - Slow resumption comes from LP lacking Sarathi's rule of blocking the
      queue until the evicted request fits; the penalty does not change this.
      Such a rule would be a formulation change and is out of scope.
+
+### Eviction results (2026-11-29)
+
+Unity job 2398531 at `8bbbecd`, one A16 on `gpu051`. All 18 runs drained
+with zero output-count mismatches and no failures. Values are pooled over
+seeds 101–103.
+
+| Cache, arm | TTFT miss | Median TTFT | TTFT p90 | Evictions | Repeated prompt tokens | Victim context (median) | Eviction to readmission (median, max) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 690, Sarathi | 71.1% | 995 ms | 1,952 ms | 17 | 7,889 | 550 | 0.1 s, 0.4 s |
+| 690, LP | 62.0% | 581 ms | 5,700 ms | 35 | 26,353 | 777 | 3.2 s, 24.9 s |
+| 690, LP + penalty | 63.4% | 614 ms | 4,095 ms | 32 | 22,817 | 742 | 6.0 s, 33.8 s |
+| 517, Sarathi | 88.7% | 2,864 ms | 5,187 ms | 28 | 11,843 | 459 | 0.05 s, 0.3 s |
+| 517, LP | 66.4% | 789 ms | 13,159 ms | 65 | 47,536 | 766 | 6.8 s, 45.4 s |
+| 517, LP + penalty | 69.0% | 1,173 ms | 11,736 ms | 85 | 60,399 | 725 | 8.9 s, 41.1 s |
+
+Gap miss rates stayed at or below 0.2% in every arm. Pooled gaps hide the
+few long post-eviction gaps. LP planning took 5.2–6.3 ms per batch.
+
+- Under pressure, LP had fewer first-token misses than Sarathi at both cache
+  sizes, pooled, and in 5 of the 6 seed and cache pairs. The exception was
+  seed 101 at 690 blocks (Sarathi 46.9% vs. LP 53.5%). LP's slow tail was
+  much longer. Its evicted requests
+  waited seconds to come back, against about 0.1 s for Sarathi.
+- Hypothesis 1 holds: LP's victims were larger (725–777 tokens against
+  459–550). LP also evicted 2–3 times as often and redid 3–5 times as much
+  prompt work in the same memory.
+- Hypothesis 2 is not supported. The penalty did not reduce evictions (32
+  vs. 35 at 690, 85 vs. 65 at 517) or repeats (at most 2–3 per request in
+  both). Likely reason: these evictions are forced by memory, and pricing
+  large victims shifts LP toward smaller ones, so it needs more of them.
+- Hypothesis 3 is consistent with the data. Sarathi's rule of blocking the
+  queue until the evicted request fits brings evicted requests back fast,
+  but it stalls new arrivals, so its median TTFT rises. LP lets new arrivals
+  through and leaves evicted requests waiting. That is a tradeoff, not a
+  uniform loss.
 
 ## Stopping point
 

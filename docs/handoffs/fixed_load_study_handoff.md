@@ -13,11 +13,18 @@ and the evidence. Evidence: [`validation_output/fixed_load_study/20261129/`](../
   time passes. Measurement reuses the pilot's `OutputClock` and
   `latency_metrics`. It times `schedule()` for both policies and splits LP
   planning time by stage. Optional features: a busy-wait delay control, a
-  fixed cache size, and saved LP problems. No production file changed.
+  fixed cache size, an LP eviction penalty `1 + kappa * L_i`, and saved LP
+  problems. It fails any run in which a finished request's verified output
+  count differs from `max_tokens`.
+- `sarathi/core/datatypes/sequence.py` (at `8bbbecd`): the stop rule counts
+  outputs across recomputation, for every scheduler, so evicted requests no
+  longer overgenerate (D-22 stop count). Four tests and two reference drivers
+  that expected the old overgeneration were updated. All runs before
+  `8bbbecd` used the old rule.
 - `scripts/fixed_load_offline_compare.py` times exact ILP and PH1 on saved
   problems through a validated plan.
-- `tests/test_fixed_load_study.py`: 18 CPU tests.
-- Batch jobs: `scripts/fixed_load_{calibration,tuning,evaluation,diagnostics}.sbatch`.
+- `tests/test_fixed_load_study.py`: 21 CPU tests.
+- Batch jobs: `scripts/fixed_load_{calibration,tuning,evaluation,diagnostics,eviction}.sbatch`.
 
 ## Runs
 
@@ -31,6 +38,7 @@ one A16, with the existing `env/`, torch 2.3.0+cu121, and driver 595.91.07.
 | `evaluation/` | 2394221, `gpu051` | `d9c12c1` | 9/9 exit 0 |
 | `diagnostics/` | 2394535, `gpu051` | `252237b` | 7/7 exit 0. The tight cache was 651 blocks. |
 | `offline/` | Mac arm64, `.venv` Python 3.10.21 | `252237b` + `scripts/fixed_load_offline_compare.py` | 51/51 states comparable |
+| `eviction/` | 2398531, `gpu051` | `8bbbecd` | 18/18 exit 0, zero output-count mismatches. Cache at 690 and 517 blocks. |
 
 Each job folder keeps the batch script, commands, exit codes, runtime
 record, Slurm accounting, one `summary.json` per run (configuration,
@@ -41,16 +49,17 @@ results and raw traces (`per_request.json`, `run.json`) stay on Unity under
 
 ## CPU checks
 
-At `252237b` plus the offline script and its test, in `.venv` (uv, Python
-3.10.21, `requirements-cpu.txt`), `make test-cpu PYTHON=.venv/bin/python`
-passes all 16 modules. `test_fixed_load_study` has 18 tests.
+At `8bbbecd`, in `.venv` (uv, Python 3.10.21, `requirements-cpu.txt`),
+`make test-cpu PYTHON=.venv/bin/python` passes all 16 modules (310 tests).
+`test_fixed_load_study` has 21 tests.
 
 ## Not established
 
 The acceptable service difference and the acceptable live overhead are
 not established, and neither is any capacity claim. The service results
-cover three seeds at one load on one GPU type. Results under preemption are
-affected by inherited overgeneration (D-22), as are the voluntary
-preemptions at the resident limit (F02, κ). The cause of the boost's worse
-results, and which decisions differ between LP and delayed Sarathi, are
-open. `docs/project_status.md` was not updated.
+cover three seeds at one load on one GPU type. Tight-cache results before
+`8bbbecd` include overgeneration (D-22). The D-22 output representation,
+LP's repeated forced evictions and slow readmission (F02), and the choice of
+κ remain open. The cause of the boost's worse results, and which decisions
+differ between LP and delayed Sarathi, are also open.
+`docs/project_status.md` was not updated.
