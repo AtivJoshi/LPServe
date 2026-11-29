@@ -54,6 +54,174 @@ through evictions requires a shared, validated output limit. [Pilot evidence](..
   differences, and any loss in PH1's objective value. Keep these diagnostics
   outside the timed serving runs.
 
+## Agreed run plan (2026-11-28)
+
+Provisional inputs for this study only. D-01–D-04 stay OPEN.
+
+- **Matched limits.** Sarathi runs first-come first-served with a fixed chunk
+  size. LP uses `b_max = c_max = chunk_size` and `s_max = max_num_seqs`,
+  with `max_num_seqs < chunk_size` so Sarathi never exceeds the budget.
+  Both use the same block manager and watermark and the full profiled cache.
+- **Controls.** Use the existing timed coefficient with forecast 0, so
+  `boost = 1 + clamp(elapsed / target, 0, 2)`. Decode reward is
+  `rho * boost` and prompt-token reward is `boost / K`. Report `rho * K`,
+  the number of prompt tokens one decode is worth. Analysis, not yet
+  measured: with `rho = 1` and these limits, LP should behave like Sarathi.
+- **Workload.** About 256 Poisson arrivals. Prompts are uniform in 64–768
+  tokens and outputs in 16–128, with real TinyLlama weights on one A16,
+  greedy decoding and `ignore_eos`. Each workload is saved and hashed.
+  Calibration seeds 1 and 2, evaluation seeds 101–103. The drain limit is
+  the last arrival plus 60 s.
+- **Calibration.** (1) Measure single-request service times. (2) Choose
+  the chunk size from {256, 512} with Sarathi only. (3) Choose the rate with a
+  Sarathi-only sweep: 30–70% of batches are full and mix prompt and decode
+  work, and the run drains. (4) Set the gap target to 2× a full-budget batch
+  time and the first-token target to 3× the isolated first-token time of a
+  median prompt. Adjust once if Sarathi's calibration miss rate is outside
+  5–50%. (5) Tune LP at Sarathi's chunk size over `rho * K` in {1, 2, 0.5}
+  and `rho = 1` (`rho * K = K`), with the boost on, plus the boost off at
+  the chosen value. Select the
+  setting with the fewest first-token misses whose gap-miss rate is no worse
+  than Sarathi's. Freeze the settings before evaluation.
+- **Evaluation.** Compare Sarathi with tuned LP, plus LP at `rho = 1` as a
+  secondary arm. Run each policy in its own engine process with a warm-up,
+  alternating which policy goes first.
+- **Interpretation note.** Both schedulers inherit a discarded sample on
+  the batch that finishes a prompt, so TTFT includes one extra batch
+  compared with upstream Sarathi.
+
+## Calibration data (2026-11-29)
+
+Unity job 2393370 at `33c77ea`, one A16 on `gpu048`, 15 runs, all exit 0 with
+no preemptions. Evidence is on Unity under
+`benchmark_output/unity-jobs/20261129T042359Z/`. Observed, seed 1:
+
+- Isolated 416-token prompt TTFT: Sarathi 111.9 ms (chunk 256) and
+  105.3 ms (512). LP at `rho = 1` was 117.4 and 109.4 ms, scheduling
+  about 1.4 ms per batch.
+- Sarathi sweep: chunk 256 at 8 req/s has 43% full and mixed batches,
+  stable TTFT across arrival quarters, median TTFT 275 ms, and gap p99
+  57 ms. At 12 req/s and above, TTFT grows through the run for both
+  chunk sizes. Chunk 512 at 8 req/s has median TTFT 382 ms and gap p99
+  121 ms. The median full-budget batch at chunk 256 and 8 req/s is 52.2 ms.
+- LP path check (`rho = 1`, chunk 256, 8 req/s, placeholder targets, one
+  run): median TTFT 428 ms, gap p99 65 ms, scheduling 4.7 ms per batch
+  median (10% of wall time). Planning outside the solver took longer than
+  the solver itself (1.8 ms).
+
+**Frozen 2026-11-29.** Chunk 256, 8 req/s, first-token target 336 ms
+(3 × 111.9), and gap target 104 ms (2 × 52.2). With these targets, Sarathi
+misses 37% of first tokens and 0.1% of gaps on calibration. Agreed rule
+details:
+
+- Choose the chunk size that is better on both Sarathi's median TTFT and its
+  gap p99 at the chosen rate. This avoids the circularity of a target that
+  depends on the chunk size.
+- A qualifying rate must also show no TTFT growth across arrival quarters.
+- The 5–50% band applies to first-token misses only. Sarathi keeps gaps
+  near one batch, so a gap miss here roughly means a skipped decode.
+
+## LP tuning data (2026-11-29)
+
+Unity job 2393653 at `57ad5a0`, one A16 on `gpu051`, seeds 1 and 2
+pooled, frozen calibration settings. Evidence is on Unity under
+`benchmark_output/unity-jobs/20261129T045304Z/`.
+
+| Setting (`rho * K`, boost) | First-token miss | Gap miss | Scheduling per batch |
+| --- | --- | --- | --- |
+| Sarathi | 44.3% | 0.09% | 0.08 ms |
+| 256, on | 62.1% | 0% | 4.75 ms |
+| 256, off | 49.8% | 0% | 4.54 ms |
+| 2, on | 62.3% | 19.1% | 5.17 ms |
+| 2, off | 52.7% | 0% | 4.49 ms |
+| 1, off | 56.2% | 0% | 4.51 ms |
+| 0.5, off | 71.1% | 32.7% | 6.67 ms |
+
+- With the boost on, `rho * K` of 1 and 0.5 failed the no-preemption check
+  on both seeds (179–438 preemptions). Every preemption happened with 63–64
+  residents, at the `max_num_seqs = 64` limit, and almost every victim had
+  already produced output. With ample cache, PH1 traded a resident for a
+  waiting prompt worth more than the penalty of 1. At 0.5, only 52 and 102
+  of 256 requests finished by the drain limit. This relates to open F02 and
+  the preemption penalty (κ, D-01–D-04).
+- Turning the boost off gave fewer first-token misses at every `rho * K`.
+  The cause is not yet explained.
+- Under the agreed rule, 256 with the boost on is the only boost-on setting
+  that meets the gap condition. The boost-off run at that value has fewer
+  first-token misses and meets the gap condition too.
+
+**Frozen 2026-11-29.** The tuned LP arm is `rho * K = 256` (`rho = 1`) with
+the boost off. The secondary arm is `rho = 1` with the boost on, so the two
+LP arms differ only in the urgency boost. Settings that preempted with
+ample cache are excluded from the service comparison. Interpretation: with
+equal priorities, the first evaluation mainly tests whether LP can match
+Sarathi, and at what scheduling cost.
+
+## Evaluation results (2026-11-29)
+
+Unity job 2394221 at `d9c12c1`, one A16 on `gpu051`, seeds 101–103, frozen
+settings, rotating arm order. All 9 runs drained with no preemptions,
+failures, unfinished requests, or unresolved events. Evidence is on Unity
+under `benchmark_output/unity-jobs/20261129T053437Z/`.
+
+| Arm | First-token miss | Mean miss size | Gap miss | Gap p99 | Scheduling per batch |
+| --- | --- | --- | --- | --- | --- |
+| Sarathi | 39.2% | 84 ms | 0.13% | 57–59 ms | 0.07 ms |
+| LP, `rho = 1`, boost off | 47.3% | 276 ms | 0% | 63–66 ms | 4.15 ms |
+| LP, `rho = 1`, boost on | 56.4% | 208 ms | 0% | 63–66 ms | 4.36 ms |
+
+- Sarathi had fewer first-token misses than both LP arms in every seed, and
+  the boost-off LP arm beat the boost-on arm in every seed.
+- LP planning took about 10% of wall time. The solver accounted for 41%
+  of planning (1.7 ms). Whole-action selection took 0.75 ms, precommit
+  validation 0.53 ms, state capture 0.49 ms, and problem build 0.43 ms.
+- LP ran fewer, fuller batches than Sarathi (for example 940 vs. 1,096 on
+  seed 101). That fits queueing caused by planning time, but whether
+  overhead alone explains the gap has not been tested.
+- These are three seeds at one load on one GPU. The acceptable service
+  difference and the acceptable live overhead remain open.
+
+## Diagnostics (2026-11-29)
+
+Unity job 2394535 at `252237b`, one A16 on `gpu051`, 7 runs, all exit 0.
+Evidence is on Unity under `benchmark_output/unity-jobs/20261129T055503Z/`.
+
+**Overhead-matched control.** Sarathi with a 4.1 ms busy wait after each
+decision (seeds 101–103) missed 54.9% of first tokens. The tuned LP arm
+missed 47.3% and undelayed Sarathi 39.2%. LP had fewer misses than delayed
+Sarathi in every seed (32 vs. 38%, 50 vs. 57%, 59 vs. 70%), but a longer
+slow tail on seeds 102 and 103 (90th-percentile TTFT 1,282 vs. 1,001 ms and
+1,591 vs. 933 ms). So at matched overhead, LP's choices did better than
+Sarathi's on first-token misses. Planning time accounts for the whole gap
+to Sarathi, and more. The fixed 4.1 ms delay only approximates LP's
+overhead, which varied from 3.8 to 4.6 ms per seed. Which decisions differ
+is not yet known.
+
+**Tight cache (seed 101, 651 blocks).** That is 60% of LP's full-cache
+peak of 1,085 blocks (Sarathi's peak was 862). Both arms drained.
+
+| | Preemptions (requests) | Repeated prompt tokens | Resume to next token | Overgenerated requests | TTFT p90 |
+| --- | --- | --- | --- | --- | --- |
+| Sarathi | 5 (5) | 1,766 | median 169 ms, max 257 ms | 5 of 5 (up to 127 for 112) | 987 ms |
+| LP | 12 (6) | 9,506 | median 3.2 s, max 9.8 s | 6 of 6 (up to 264 for 92) | 5,030 ms |
+
+Every preemption came after output began, and every preempted request
+produced more tokens than requested (inherited D-22). The two arms did
+different amounts of work, so these runs describe behavior and do not
+compare service. Full-cache reruns reproduced the evaluation within about
+2 points of first-token miss rate.
+
+**Offline exact ILP versus PH1.** The comparison used 51 saved states (28
+from full-cache evaluation runs, 23 from the tight-cache LP run, with 1–46
+requests each), the same rewards and constraints, both planners timed
+through a validated plan, and 5 repeats each. It ran on the Mac (arm64),
+not the Unity CPU. PH1 lost no objective value on any state. 40 states had
+identical actions and 11 were ties with different actions. Neither planner
+failed or hit the 10 s limit. Median planning time was 1.07 ms for PH1 and
+0.86 ms for the exact ILP with full cache, and 1.36 ms and 1.60 ms with
+tight cache. This is timing evidence for the OPEN live-ILP decision, from
+small states only.
+
 ## Stopping point
 
 Stop after reporting the fixed-load comparison, paired planning timings, and

@@ -1,0 +1,15 @@
+== isolated_sarathi_c256: --policy sarathi --chunk-size 256 --seed 1 --interval 2.0 --num-requests 8 --prompt-range 416 416 --output-range 32 32 --warmup-requests 2 --drain-seconds 10
+== isolated_lp_rho1_c256: --policy lp --chunk-size 256 --prompt-tokens-per-decode 256 --seed 1 --interval 2.0 --num-requests 8 --prompt-range 416 416 --output-range 32 32 --warmup-requests 2 --drain-seconds 10
+== isolated_sarathi_c512: --policy sarathi --chunk-size 512 --seed 1 --interval 2.0 --num-requests 8 --prompt-range 416 416 --output-range 32 32 --warmup-requests 2 --drain-seconds 10
+== isolated_lp_rho1_c512: --policy lp --chunk-size 512 --prompt-tokens-per-decode 512 --seed 1 --interval 2.0 --num-requests 8 --prompt-range 416 416 --output-range 32 32 --warmup-requests 2 --drain-seconds 10
+== sweep_sarathi_c256_r4: --policy sarathi --chunk-size 256 --seed 1 --rate 4
+== sweep_sarathi_c256_r8: --policy sarathi --chunk-size 256 --seed 1 --rate 8
+== sweep_sarathi_c256_r12: --policy sarathi --chunk-size 256 --seed 1 --rate 12
+== sweep_sarathi_c256_r16: --policy sarathi --chunk-size 256 --seed 1 --rate 16
+== sweep_sarathi_c256_r20: --policy sarathi --chunk-size 256 --seed 1 --rate 20
+== sweep_sarathi_c512_r4: --policy sarathi --chunk-size 512 --seed 1 --rate 4
+== sweep_sarathi_c512_r8: --policy sarathi --chunk-size 512 --seed 1 --rate 8
+== sweep_sarathi_c512_r12: --policy sarathi --chunk-size 512 --seed 1 --rate 12
+== sweep_sarathi_c512_r16: --policy sarathi --chunk-size 512 --seed 1 --rate 16
+== sweep_sarathi_c512_r20: --policy sarathi --chunk-size 512 --seed 1 --rate 20
+== pathcheck_lp_rho1_c256_r8: --policy lp --chunk-size 256 --prompt-tokens-per-decode 256 --seed 1 --rate 8 --save-problems-every 50

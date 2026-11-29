@@ -13,6 +13,7 @@ See [plans and assignments](../plans/README.md) for the PH1 soft-SLO study and S
 
 | Topic | Date and revision | Status and when to consult |
 | --- | --- | --- |
+| [Fixed-load service study](fixed_load_study_handoff.md) | 2026-11-29, `33c77ea`–`252237b` | Bounded GPU comparison of Sarathi and PH1 at one contended load, plus an overhead-matched control, a tight-cache diagnostic, and offline exact-ILP timing. Results are in the [brief](../plans/fixed_load_service_milestone.md). |
 | [Prompt-completion bonus](../../validation_output/soft_slo_pilot/20261103T092827Z_completion_bonus/) | 2026-11-03, `58303fd` + changes | Bounded offline and CPU/GPU evidence. Compare earlier prompt completion with gaps for requests already streaming. |
 | [Registration-order check](../../validation_output/soft_slo_pilot/20261103T090031Z_registration_order/) | 2026-11-03, `5d99fe4` + changes | Both GPU orders passed. The tight-first CPU run failed its action-difference check. Use for sensitivity to ordering at equal arrival times. |
 | [PH1 soft-SLO pilot](ph1_soft_slo_pilot_handoff.md) | 2026-11-03, `bcd6c93` + changes | Bounded CPU/GPU evidence. Find timing inputs, output-clock checks, ample-cache results, and the rebuild witness. |
