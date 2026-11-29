@@ -54,6 +54,42 @@ through evictions requires a shared, validated output limit. [Pilot evidence](..
   differences, and any loss in PH1's objective value. Keep these diagnostics
   outside the timed serving runs.
 
+## Agreed run plan (2026-11-28)
+
+Provisional inputs for this study only. D-01–D-04 stay OPEN.
+
+- **Matched limits.** Sarathi runs first-come first-served with a fixed chunk
+  size. LP uses `b_max = c_max = chunk_size` and `s_max = max_num_seqs`,
+  with `max_num_seqs < chunk_size` so Sarathi never exceeds the budget.
+  Both use the same block manager and watermark and the full profiled cache.
+- **Controls.** Use the existing timed coefficient with forecast 0, so
+  `boost = 1 + clamp(elapsed / target, 0, 2)`. Decode reward is
+  `rho * boost` and prompt-token reward is `boost / K`. Report `rho * K`,
+  the number of prompt tokens one decode is worth. Analysis, not yet
+  measured: with `rho = 1` and these limits, LP should behave like Sarathi.
+- **Workload.** About 256 Poisson arrivals. Prompts are uniform in 64–768
+  tokens and outputs in 16–128, with real TinyLlama weights on one A16,
+  greedy decoding and `ignore_eos`. Each workload is saved and hashed.
+  Calibration seeds 1 and 2, evaluation seeds 101–103. The drain limit is
+  the last arrival plus 60 s.
+- **Calibration.** (1) Measure single-request service times. (2) Choose
+  the chunk size from {256, 512} with Sarathi only. (3) Choose the rate with a
+  Sarathi-only sweep: 30–70% of batches are full and mix prompt and decode
+  work, and the run drains. (4) Set the gap target to 2× a full-budget batch
+  time and the first-token target to 3× the isolated first-token time of a
+  median prompt. Adjust once if Sarathi's calibration miss rate is outside
+  5–50%. (5) Tune LP at Sarathi's chunk size over `rho * K` in {1, 2, 0.5}
+  and `rho = 1` (`rho * K = K`), with the boost on, plus the boost off at
+  the chosen value. Select the
+  setting with the fewest first-token misses whose gap-miss rate is no worse
+  than Sarathi's. Freeze the settings before evaluation.
+- **Evaluation.** Compare Sarathi with tuned LP, plus LP at `rho = 1` as a
+  secondary arm. Run each policy in its own engine process with a warm-up,
+  alternating which policy goes first.
+- **Interpretation note.** Both schedulers inherit a discarded sample on
+  the batch that finishes a prompt, so TTFT includes one extra batch
+  compared with upstream Sarathi.
+
 ## Stopping point
 
 Stop after reporting the fixed-load comparison, paired planning timings, and
