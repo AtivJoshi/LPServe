@@ -121,6 +121,42 @@ details:
 - The 5–50% band applies to first-token misses only. Sarathi keeps gaps
   near one batch, so a gap miss here roughly means a skipped decode.
 
+## LP tuning data (2026-11-29)
+
+Unity job 2393653 at `57ad5a0`, one A16 on `gpu051`, seeds 1 and 2
+pooled, frozen calibration settings. Evidence is on Unity under
+`benchmark_output/unity-jobs/20261129T045304Z/`.
+
+| Setting (`rho * K`, boost) | First-token miss | Gap miss | Scheduling per batch |
+| --- | --- | --- | --- |
+| Sarathi | 44.3% | 0.09% | 0.08 ms |
+| 256, on | 62.1% | 0% | 4.75 ms |
+| 256, off | 49.8% | 0% | 4.54 ms |
+| 2, on | 62.3% | 19.1% | 5.17 ms |
+| 2, off | 52.7% | 0% | 4.49 ms |
+| 1, off | 56.2% | 0% | 4.51 ms |
+| 0.5, off | 71.1% | 32.7% | 6.67 ms |
+
+- With the boost on, `rho * K` of 1 and 0.5 failed the no-preemption check
+  on both seeds (179–438 preemptions). Every preemption happened with 63–64
+  residents, at the `max_num_seqs = 64` limit, and almost every victim had
+  already produced output. With ample cache, PH1 traded a resident for a
+  waiting prompt worth more than the penalty of 1. At 0.5, only 52 and 102
+  of 256 requests finished by the drain limit. This relates to open F02 and
+  the preemption penalty (κ, D-01–D-04).
+- Turning the boost off gave fewer first-token misses at every `rho * K`.
+  The cause is not yet explained.
+- Under the agreed rule, 256 with the boost on is the only boost-on setting
+  that meets the gap condition. The boost-off run at that value has fewer
+  first-token misses and meets the gap condition too.
+
+**Frozen 2026-11-29.** The tuned LP arm is `rho * K = 256` (`rho = 1`) with
+the boost off. The secondary arm is `rho = 1` with the boost on, so the two
+LP arms differ only in the urgency boost. Settings that preempted with
+ample cache are excluded from the service comparison. Interpretation: with
+equal priorities, the first evaluation mainly tests whether LP can match
+Sarathi, and at what scheduling cost.
+
 ## Stopping point
 
 Stop after reporting the fixed-load comparison, paired planning timings, and
