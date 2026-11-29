@@ -24,7 +24,7 @@ clean.
 
 ## Important operating rules
 
-- Start a `tmux` session before requesting resources.
+- Start a `tmux` session before requesting an interactive allocation.
 - Never run model initialization, CUDA checks, or benchmarks on a login node.
 - A Unity GPU hostname such as `gpu048` belongs to one allocation and is not a
   reusable hostname.
@@ -33,6 +33,45 @@ clean.
 - Run `ray stop` after a failed or completed benchmark to remove local Ray
   processes.
 - Do not use the smoke-test timings as performance results.
+
+## Submit, monitor, and collect from the Mac
+
+Each collaborator uses their own Unity account, `ssh unity` alias, and
+`~/LPServe` checkout. For an experiment that only changes settings, pin a
+commit on `main`. Use a temporary branch if unfinished code needs isolation.
+Before submitting, make sure Unity has a clean checkout at the selected commit.
+
+From the Mac checkout, pass the full Git commit to the
+[launcher](../scripts/unity-smoke.sh). It uses the [one-request TinyLlama
+smoke job](../scripts/smoke.sbatch) by default.
+
+```bash
+revision=$(git rev-parse HEAD)
+bash scripts/unity-smoke.sh submit "$revision"
+```
+
+- **Submit.** The launcher prints and saves the commit, run key, Slurm job ID,
+  and Unity run directory in `benchmark_output/unity-jobs/<run>/submission.txt`
+  on the Mac. Slurm sends completion or failure mail to the Unity account.
+- **Monitor.** Use `ssh unity squeue -j "$job"` about once a minute while the
+  job is queued or running. Report meaningful changes. When it leaves the
+  queue, use `ssh unity sacct -X -j "$job"` to confirm its final state and
+  exit code. If monitoring is interrupted, resume with the saved job ID.
+- **Collect.** Once Slurm records a final state, run
+  `bash scripts/unity-smoke.sh collect "$run" "$job"` with the saved run key and
+  job ID. It records submit, start, and end times in UTC and verifies the
+  downloaded summary. The full logs and benchmark outputs stay on Unity.
+
+For a study case, pass its checked-in batch script as the third argument
+(`submit "$revision" path/to/case.sbatch`). The script receives the Unity run
+directory and the pinned commit as its two arguments. Follow the smoke job's
+environment and import checks, write the resolved configuration and compact
+evidence directly in the run's `summary/` directory, and use the approved
+single-A16 profile unless a different profile is authorized.
+
+The Mac-to-Unity smoke passed on 2026-11-28 EST, Slurm job `2389634` at
+`adf4b262980c8e1b4c729b12d71d02b913c83040`. Its Unity evidence is under
+`~/LPServe/benchmark_output/lpserve-unity-smoke/20261129T014752Z/`.
 
 ## Working inside an existing allocation
 
