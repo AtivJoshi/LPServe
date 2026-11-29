@@ -1,0 +1,20 @@
+`torch_dtype` is deprecated! Use `dtype` instead!
+WARNING 11-29 05:22:46 config.py:666] Casting torch.bfloat16 to torch.float16.
+INFO 11-29 05:22:47 base_llm_engine.py:69] Initializing an LLM engine with config: model='/home/atjoshi_umass_edu/.cache/huggingface/hub/models--TinyLlama--TinyLlama-1.1B-Chat-v1.0/snapshots/fe8a4ea1ffedaf415f4da2f062534de366a451e6', tokenizer='/home/atjoshi_umass_edu/.cache/huggingface/hub/models--TinyLlama--TinyLlama-1.1B-Chat-v1.0/snapshots/fe8a4ea1ffedaf415f4da2f062534de366a451e6', tokenizer_mode=auto, revision=None, trust_remote_code=True, dtype=torch.float16, download_dir=None, load_format=auto, tensor_parallel_size=1, pipeline_parallel_size=1, seed=42)
+2026-11-29 05:22:47,410	INFO worker.py:1683 -- Using address local set in the environment variable RAY_ADDRESS
+2026-11-29 05:22:53,960	INFO worker.py:2024 -- Started a local Ray instance.
+INFO 11-29 05:23:07 base_llm_engine.py:147] Starting workers with resource mapping: [(None, 0)]
+INFO 11-29 05:23:07 base_llm_engine.py:190] Initializing workers with distributed init method: tcp://10.100.20.51:33713
+[36m(RayWorker pid=3949655)[0m INFO 11-29 05:23:18 base_worker.py:103] Worker 0 is using device 0
+[36m(RayWorker pid=3949655)[0m INFO 11-29 05:23:18 base_worker.py:122] Initializing worker 0 on device cuda:0, tensor parallel rank 0 and pipeline parallel rank 0.
+[36m(RayWorker pid=3949655)[0m INFO 11-29 05:23:19 base_worker.py:138] Model initialized on worker 0.
+INFO 11-29 05:23:20 base_llm_engine.py:243] # GPU blocks: 15581
+INFO 11-29 05:23:20 base_llm_engine.py:130] Scheduler initialised, block_manager has 15581 total blocks
+CHECK FAILED: CheckFailure 410 preemptions with ample cache
+Traceback (most recent call last):
+  File "/home/atjoshi_umass_edu/LPServe/scripts/fixed_load_study.py", line 830, in main
+    check(args.allow_preemption or analysis["preemptions"] == 0,
+  File "/home/atjoshi_umass_edu/LPServe/scripts/check_lp_scheduler_gpu.py", line 101, in check
+    raise CheckFailure(message)
+check_lp_scheduler_gpu.CheckFailure: 410 preemptions with ample cache
+RESULT: FAIL

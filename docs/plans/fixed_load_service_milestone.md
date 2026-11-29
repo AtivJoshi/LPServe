@@ -181,6 +181,47 @@ under `benchmark_output/unity-jobs/20261129T053437Z/`.
 - These are three seeds at one load on one GPU. The acceptable service
   difference and the acceptable live overhead remain open.
 
+## Diagnostics (2026-11-29)
+
+Unity job 2394535 at `252237b`, one A16 on `gpu051`, 7 runs, all exit 0.
+Evidence is on Unity under `benchmark_output/unity-jobs/20261129T055503Z/`.
+
+**Overhead-matched control.** Sarathi with a 4.1 ms busy wait after each
+decision (seeds 101–103) missed 54.9% of first tokens. The tuned LP arm
+missed 47.3% and undelayed Sarathi 39.2%. LP had fewer misses than delayed
+Sarathi in every seed (32 vs. 38%, 50 vs. 57%, 59 vs. 70%), but a longer
+slow tail on seeds 102 and 103 (90th-percentile TTFT 1,282 vs. 1,001 ms and
+1,591 vs. 933 ms). So at matched overhead, LP's choices did better than
+Sarathi's on first-token misses. Planning time accounts for the whole gap
+to Sarathi, and more. The fixed 4.1 ms delay only approximates LP's
+overhead, which varied from 3.8 to 4.6 ms per seed. Which decisions differ
+is not yet known.
+
+**Tight cache (seed 101, 651 blocks).** That is 60% of LP's full-cache
+peak of 1,085 blocks (Sarathi's peak was 862). Both arms drained.
+
+| | Preemptions (requests) | Repeated prompt tokens | Resume to next token | Overgenerated requests | TTFT p90 |
+| --- | --- | --- | --- | --- | --- |
+| Sarathi | 5 (5) | 1,766 | median 169 ms, max 257 ms | 5 of 5 (up to 127 for 112) | 987 ms |
+| LP | 12 (6) | 9,506 | median 3.2 s, max 9.8 s | 6 of 6 (up to 264 for 92) | 5,030 ms |
+
+Every preemption came after output began, and every preempted request
+produced more tokens than requested (inherited D-22). The two arms did
+different amounts of work, so these runs describe behavior and do not
+compare service. Full-cache reruns reproduced the evaluation within about
+2 points of first-token miss rate.
+
+**Offline exact ILP versus PH1.** The comparison used 51 saved states (28
+from full-cache evaluation runs, 23 from the tight-cache LP run, with 1–46
+requests each), the same rewards and constraints, both planners timed
+through a validated plan, and 5 repeats each. It ran on the Mac (arm64),
+not the Unity CPU. PH1 lost no objective value on any state. 40 states had
+identical actions and 11 were ties with different actions. Neither planner
+failed or hit the 10 s limit. Median planning time was 1.07 ms for PH1 and
+0.86 ms for the exact ILP with full cache, and 1.36 ms and 1.60 ms with
+tight cache. This is timing evidence for the OPEN live-ILP decision, from
+small states only.
+
 ## Stopping point
 
 Stop after reporting the fixed-load comparison, paired planning timings, and

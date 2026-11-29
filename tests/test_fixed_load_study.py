@@ -17,6 +17,7 @@ sys.path.insert(0, str(REPO_ROOT))
 sys.path.insert(0, str(REPO_ROOT / "scripts"))
 
 import exact_integer_plan as eip  # noqa: E402
+import fixed_load_offline_compare as flo  # noqa: E402
 import fixed_load_study as fls  # noqa: E402
 import soft_slo_pilot as pilot  # noqa: E402
 from check_lp_scheduler_gpu import CheckFailure, to_jsonable  # noqa: E402
@@ -348,6 +349,27 @@ class LiveCpuTest(unittest.TestCase):
         self.assertEqual((m["preemptions"], m["repeated_prefill_tokens"],
                           m["output_count_mismatches"]), (0, 0, []))
         self.assertGreater(m["peak_used_blocks"], 0)
+
+    def test_offline_compare_times_both_planners_on_saved_problems(self):
+        workload = fls.make_workload(seed=5, **SMALL)
+        run, _ = self._run("lp", workload, drain_seconds=10.0,
+                           save_problems_every=4)
+        saved = [s["lp_problem"] for s in run["steps"] if "lp_problem" in s]
+        self.assertTrue(saved)
+        rows = [flo.compare_problem(r, repeats=2) for r in saved]
+        for row in rows:
+            self.assertEqual((row["ph1_status"], row["exact_status"]),
+                             ("SchedulingSuccess", "IntegerOptimum"))
+            self.assertGreater(row["ph1_seconds"], 0)
+            self.assertGreater(row["exact_seconds"], 0)
+            self.assertIn(row["comparison"]["attribution"], {
+                "identical_actions", "tied_optimum_different_actions",
+                "extraction_loss"})
+        summary = flo.summarize(rows)
+        self.assertEqual((summary["problems"], summary["comparable"],
+                          summary["ph1_failures"], summary["exact_failures"]),
+                         (len(rows), len(rows), 0, 0))
+        self.assertGreaterEqual(summary["extraction_loss"]["max"], -1e-9)
 
     def test_cli_cpu_run_writes_artifacts(self):
         with tempfile.TemporaryDirectory() as tmp:
