@@ -298,6 +298,57 @@ class LiveCpuTest(unittest.TestCase):
         ttft = a["latency_by_class"][fls.SLO_CLASS]["ttft"]
         self.assertEqual(ttft["observed"], 0)
 
+    def test_schedule_delay_control_waits_after_each_decision(self):
+        workload = fls.make_workload(seed=3, **SMALL)
+        config = fls.policy_config("sarathi", chunk_size=32, max_num_seqs=8,
+                                   schedule_delay=0.002)
+        engine = fls.build_cpu_engine(config, 256)
+        run = fls.run_workload(engine, config, workload, (0.05, 0.02),
+                               label="delay", drain_seconds=10.0)
+        self.assertIsNone(run["failure"])
+        steps = [s for s in run["steps"] if s["scheduled"]]
+        self.assertTrue(steps)
+        for s in steps:
+            self.assertGreaterEqual(s["added_delay_seconds"], 0.002)
+            self.assertGreaterEqual(s["schedule_seconds"],
+                                    s["added_delay_seconds"])
+        a = fls.analyze_run(run, config)
+        self.assertGreaterEqual(a["added_delay_seconds"]["median"], 0.002)
+        with self.assertRaises(CheckFailure):
+            fls.policy_config("sarathi", chunk_size=32, max_num_seqs=8,
+                              schedule_delay=-1.0)
+
+    def test_tight_cache_reports_preemption_repeated_work_and_resume(self):
+        # Four 30-token prompts with 40 outputs each need 5 blocks apiece
+        # (20 in all); 12 blocks force Sarathi to preempt and recompute.
+        workload = fls.make_workload(seed=1, num_requests=4, interval=0.0,
+                                     prompt_range=(30, 30),
+                                     output_range=(40, 40))
+        config = _small_config("sarathi")
+        engine = fls.build_cpu_engine(config, 12)
+        run = fls.run_workload(engine, config, workload, (0.05, 0.02),
+                               label="tight", drain_seconds=10.0)
+        self.assertIsNone(run["failure"])
+        a = fls.analyze_run(run, config)
+        m = a["memory_and_pressure"]
+        self.assertEqual(a["stop_reason"], "drained")
+        self.assertGreater(m["preemptions"], 0)
+        self.assertEqual(m["preemptions"], a["preemptions"])
+        self.assertGreater(m["repeated_prefill_tokens"], 0)
+        self.assertLessEqual(m["peak_used_blocks"], 12)
+        self.assertEqual(m["total_blocks"], 12)
+        self.assertEqual(m["never_resumed"], 0)
+        self.assertIsNotNone(m["resume_to_next_token_seconds"])
+        self.assertIsInstance(m["output_count_mismatches"], list)
+
+    def test_ample_cache_reports_no_pressure(self):
+        workload = fls.make_workload(seed=7, **SMALL)
+        _, a = self._run("sarathi", workload, drain_seconds=10.0)
+        m = a["memory_and_pressure"]
+        self.assertEqual((m["preemptions"], m["repeated_prefill_tokens"],
+                          m["output_count_mismatches"]), (0, 0, []))
+        self.assertGreater(m["peak_used_blocks"], 0)
+
     def test_cli_cpu_run_writes_artifacts(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "run"

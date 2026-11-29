@@ -153,15 +153,21 @@ def workload_hash(workload):
 
 
 def policy_config(policy, *, chunk_size, max_num_seqs,
-                  prompt_tokens_per_decode=None, boost=True):
-    """The matched limits of one run. Unsupported combinations fail."""
+                  prompt_tokens_per_decode=None, boost=True,
+                  schedule_delay=0.0):
+    """The matched limits of one run. Unsupported combinations fail.
+    ``schedule_delay`` (seconds) adds a busy wait after every nonempty
+    ``schedule()`` call: the overhead-matched control."""
     check(policy in POLICIES, f"unknown policy {policy!r}")
+    check(isinstance(schedule_delay, (int, float)) and schedule_delay >= 0,
+          "schedule_delay must be non-negative")
     check(isinstance(chunk_size, int) and chunk_size > 0, "chunk_size")
     check(isinstance(max_num_seqs, int) and 0 < max_num_seqs < chunk_size,
           f"max_num_seqs ({max_num_seqs}) must be positive and below "
           f"chunk_size ({chunk_size}) so Sarathi stays within its budget")
     config = dict(policy=policy, chunk_size=chunk_size,
-                  max_num_seqs=max_num_seqs)
+                  max_num_seqs=max_num_seqs,
+                  schedule_delay_seconds=float(schedule_delay))
     if policy == "sarathi":
         check(prompt_tokens_per_decode is None and boost,
               "LP coefficient options do not apply to Sarathi")
@@ -224,12 +230,22 @@ class SchedulingRecorder:
         self.keep_problem = False
         self._restore = []
         native_schedule = scheduler.schedule
+        delay = config.get("schedule_delay_seconds", 0.0)
 
         def schedule():
             start = time.perf_counter()
             outputs = None
             try:
                 outputs = native_schedule()
+                if delay and outputs.scheduled_seq_metadata_list:
+                    # Busy wait: CPU-bound like LP planning, on the
+                    # critical path after the decision is made.
+                    native_end = time.perf_counter()
+                    while time.perf_counter() - native_end < delay:
+                        pass
+                    if self.current is not None:
+                        self.current["added_delay_seconds"] = (
+                            time.perf_counter() - native_end)
                 return outputs
             finally:
                 if self.current is not None:
@@ -283,7 +299,7 @@ class SchedulingRecorder:
     def begin(self, keep_problem=False):
         self.keep_problem = keep_problem
         self.current = dict(schedule_seconds=None, stages={}, problem=None,
-                            outputs=None)
+                            outputs=None, added_delay_seconds=0.0)
 
     def end(self):
         record, self.current = self.current, None
@@ -414,6 +430,9 @@ def run_workload(engine, config, workload, targets, *, label,
             preempted = list(emitted.preempted_seq_ids)
             step = dict(index=index, started=started, returned=returned,
                         scheduled=scheduled, preempted=preempted,
+                        free_blocks=(scheduler.block_manager
+                                     .get_num_free_gpu_blocks()),
+                        added_delay_seconds=record["added_delay_seconds"],
                         **_timing_record(record))
             if record["problem"] is not None:
                 step["lp_problem"] = to_jsonable(record["problem"])
@@ -497,6 +516,7 @@ def analyze_run(run, config):
     wall = (run["steps"][-1]["returned"] - run["steps"][0]["started"]
             if run["steps"] else None)
     preemptions = sum(len(s["preempted"]) for s in run["steps"])
+    pressure = memory_and_pressure(run)
     finished = sum(r["finish_time"] is not None
                    for r in clock.requests.values())
     return dict(
@@ -519,7 +539,50 @@ def analyze_run(run, config):
         scheduling_share_of_wall=(sum(v for v in schedule if v) / wall
                                   if wall else None),
         lp_breakdown_seconds=lp,
+        added_delay_seconds=_stats([s.get("added_delay_seconds")
+                                    for s in nonempty]),
+        memory_and_pressure=pressure,
         per_request=latency["per_request"])
+
+
+def memory_and_pressure(run):
+    """Peak cache use, repeated prompt work, resumption after preemption,
+    and verified output counts that differ from the requested limit."""
+    clock = run["clock"]
+    cohort = {c["seq_id"]: c for c in run["cohort"]}
+    free = [s["free_blocks"] for s in run["steps"] if "free_blocks" in s]
+    executed = {}
+    for s in run["steps"]:
+        for sid, chunk in s["scheduled"]:
+            executed[sid] = executed.get(sid, 0) + chunk
+    repeated = {sid: n - cohort[sid]["prompt_len"]
+                for sid, n in executed.items()
+                if n > cohort[sid]["prompt_len"]}
+    resumes, after_output = [], 0
+    for s in run["steps"]:
+        for sid in s["preempted"]:
+            times = clock.requests[sid]["event_times"]
+            if any(t <= s["started"] for t in times):
+                after_output += 1
+            later = [t for t in times if t > s["returned"]]
+            resumes.append(later[0] - s["returned"] if later else None)
+    mismatched = [
+        dict(name=r["name"], verified=len(r["event_times"]),
+             requested=cohort[sid]["max_tokens"])
+        for sid, r in clock.requests.items()
+        if r["finish_time"] is not None
+        and len(r["event_times"]) != cohort[sid]["max_tokens"]]
+    return dict(
+        total_blocks=run["total_blocks"],
+        peak_used_blocks=(run["total_blocks"] - min(free)) if free else None,
+        preemptions=len(resumes), preemptions_after_output=after_output,
+        preempted_requests=len({sid for s in run["steps"]
+                                for sid in s["preempted"]}),
+        repeated_prefill_tokens=sum(repeated.values()),
+        requests_with_repeated_work=len(repeated),
+        resume_to_next_token_seconds=_stats(resumes),
+        never_resumed=sum(r is None for r in resumes),
+        output_count_mismatches=mismatched)
 
 
 def run_record(run):
@@ -693,6 +756,12 @@ def parse_args(argv=None):
                    help="LP: prompt tokens one decode is worth (rho * K)")
     p.add_argument("--no-boost", action="store_true",
                    help="LP: boost fixed at 1")
+    p.add_argument("--schedule-delay-ms", type=float, default=0.0,
+                   help="busy wait after each nonempty schedule() "
+                   "(overhead-matched control)")
+    p.add_argument("--num-gpu-blocks", type=int,
+                   help="GPU: initialize this many cache blocks instead of "
+                   "the profiled capacity (cache-pressure diagnostic)")
     p.add_argument("--ttft-target", type=float, required=True,
                    help="seconds")
     p.add_argument("--tbt-target", type=float, required=True,
@@ -745,7 +814,8 @@ def main(argv=None):
             args.policy, chunk_size=args.chunk_size,
             max_num_seqs=args.max_num_seqs,
             prompt_tokens_per_decode=args.prompt_tokens_per_decode,
-            boost=not args.no_boost)
+            boost=not args.no_boost,
+            schedule_delay=args.schedule_delay_ms / 1000.0)
         targets = (args.ttft_target, args.tbt_target)
         check(all(t > 0 for t in targets), "targets must be positive")
         gen = dict(num_requests=args.num_requests, rate=args.rate,
@@ -782,7 +852,9 @@ def main(argv=None):
                 cloudpickle.register_pickle_by_value(sys.modules[__name__])
             record = engine_args(config, model_path, out_dir / "metrics_store")
             configs = record.create_engine_configs()
-            selection = ProfiledCapacity()
+            selection = (ProfiledCapacity() if args.num_gpu_blocks is None
+                         else CacheCapacitySelection(
+                             chosen=args.num_gpu_blocks))
             t_init = time.monotonic()
             engine = pilot.build_gpu_engine_class(selection)(*configs)
             summary["engine_init_seconds"] = time.monotonic() - t_init

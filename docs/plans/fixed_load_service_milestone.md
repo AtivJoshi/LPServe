@@ -157,6 +157,30 @@ ample cache are excluded from the service comparison. Interpretation: with
 equal priorities, the first evaluation mainly tests whether LP can match
 Sarathi, and at what scheduling cost.
 
+## Evaluation results (2026-11-29)
+
+Unity job 2394221 at `d9c12c1`, one A16 on `gpu051`, seeds 101–103, frozen
+settings, rotating arm order. All 9 runs drained with no preemptions,
+failures, unfinished requests, or unresolved events. Evidence is on Unity
+under `benchmark_output/unity-jobs/20261129T053437Z/`.
+
+| Arm | First-token miss | Mean miss size | Gap miss | Gap p99 | Scheduling per batch |
+| --- | --- | --- | --- | --- | --- |
+| Sarathi | 39.2% | 84 ms | 0.13% | 57–59 ms | 0.07 ms |
+| LP, `rho = 1`, boost off | 47.3% | 276 ms | 0% | 63–66 ms | 4.15 ms |
+| LP, `rho = 1`, boost on | 56.4% | 208 ms | 0% | 63–66 ms | 4.36 ms |
+
+- Sarathi had fewer first-token misses than both LP arms in every seed, and
+  the boost-off LP arm beat the boost-on arm in every seed.
+- LP planning took about 10% of wall time. The solver accounted for 41%
+  of planning (1.7 ms). Whole-action selection took 0.75 ms, precommit
+  validation 0.53 ms, state capture 0.49 ms, and problem build 0.43 ms.
+- LP ran fewer, fuller batches than Sarathi (for example 940 vs. 1,096 on
+  seed 101). That fits queueing caused by planning time, but whether
+  overhead alone explains the gap has not been tested.
+- These are three seeds at one load on one GPU. The acceptable service
+  difference and the acceptable live overhead remain open.
+
 ## Stopping point
 
 Stop after reporting the fixed-load comparison, paired planning timings, and
