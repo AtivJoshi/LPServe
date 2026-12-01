@@ -309,6 +309,64 @@ few long post-eviction gaps. LP planning took 5.2–6.3 ms per batch.
   through and leaves evicted requests waiting. That is a tradeoff, not a
   uniform loss.
 
+## Bringing LP's service close to Sarathi (approved 2026-12-01)
+
+Goal (user, 2026-12-01): service close to Sarathi's, putting the tail ahead
+of the median. The goal is not to copy Sarathi's decisions. LP keeps its
+design: voluntary eviction, and priority that can outrank age. No precedence
+or head-of-line rows. The user authorized the three steps below, the Unity
+runs, and autonomous decisions, recorded here.
+
+A light simulation on the Mac guided the plan. It ran the real PH1 planner
+and a copy of Sarathi's rules over a model of the cache (16-token blocks,
+full-context admission, the watermark, recomputation, cumulative stop rule),
+with a fitted batch-time model and 4.9 ms of LP planning per batch. It
+reproduced the real first-token miss rates within 3 points (for example
+Sarathi 38.5%, LP 46.6%, and delayed Sarathi 54.6% at full cache). It is
+guidance, not evidence. Findings:
+
+- LP's long TTFT tail comes from its prompt order. With equal rewards, the
+  solver's vertex sets the order, and under memory pressure it favors small
+  prompts. Removing evictions alone left the p99 at 14–28 s.
+- LP's long stream gaps and redone work come from admitting more than the
+  cache can keep. In the real eviction runs, 93–100% of evictions came after
+  the first token, so they stall streams, not first tokens.
+- At full cache, oldest-first LP made exactly delayed Sarathi's decisions.
+- Rejected: a readmission multiplier (5–10 times the evictions), a higher
+  decode reward or layered rewards (more evictions, no tail gain), a low
+  age-graded penalty (2–3 times the evictions), and a memory-scaled prompt
+  reward for every request (evict-and-readmit loops).
+
+Steps and decisions:
+
+1. **Oldest-first prompt order (coefficient, D-02 provisional input).** The
+   prompt-token reward becomes `(1 + eps * k_i) / K`, where `k_i` counts the
+   arrived unfinished requests that arrived after `i`. An evicted request
+   keeps its arrival time. Decision: arrival rank rather than time since
+   arrival. Adjacent requests then differ by `eps / K` per token
+   (3.8e-6 at `eps = 1/1024`), above the solver tolerance of 1e-7. The
+   spread stays below 1.25 with 256 requests, so age alone never pays for an
+   eviction (penalty 1). The driver fails if `eps * (n - 1) >= 1`.
+   Option `--age-order-step`.
+2. **Admission reserve (study setting for both arms).** Before each
+   decision, the shared watermark becomes `h + floor(r * residents)`, where
+   residents are counted at decision start. Sarathi's `can_allocate` and the
+   LP watermark row read the same value, so the LP formulation is unchanged.
+   Only `h` now depends on state. This revisits the reserve removed by D-10
+   for the study only; the design document is unchanged. Decision: sweep
+   `r = 0.5` and `1` for LP, and run Sarathi at `r = 1` for fairness. Option
+   `--reserve-blocks-per-resident`.
+3. **Planning time.** Only changes that leave every decision unchanged.
+   A change to validation or the formulation would be a proposal, not done.
+
+Unity job for steps 1–2 (`scripts/fixed_load_sarathi_like.sbatch`):
+Sarathi; Sarathi with a busy wait equal to the measured mean LP planning time
+(decision: 4.1 ms full cache as before, 5.3 ms at 690 blocks, and 6.1 ms at
+517, from the evaluation and eviction jobs); tuned LP; oldest-first LP;
+oldest-first LP with `r = 0.5` and `r = 1`; Sarathi with `r = 1`. Full cache
+(no reserve arms), 690 and 517 blocks, seeds 101–103: 54 runs. The driver now
+also reports TTFT p50/p90/p99 and each stream's largest gap.
+
 ## Stopping point
 
 Stop after reporting the fixed-load comparison, paired planning timings, and

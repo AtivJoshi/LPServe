@@ -470,6 +470,123 @@ class LiveCpuTest(unittest.TestCase):
                              fls.workload_hash(workload))
             for name in ("run.json", "per_request.json", "cleanup.json"):
                 self.assertTrue((out / name).is_file(), name)
+            tail = summary["analysis"]["tail"]
+            self.assertEqual(set(tail["ttft_seconds"]),
+                             {"p50", "p90", "p99", "max"})
+            self.assertIsNotNone(tail["stream_max_gap_seconds"])
+
+
+class OldestFirstAndReserveTest(unittest.TestCase):
+
+    def _captured(self):
+        # A resident decode (arrived 3rd), a resident partial prefill
+        # (arrived 2nd), and a waiting request evicted earlier (arrived 1st,
+        # so it keeps the oldest place).
+        decode = _resident(0, remaining=0, output_len=2, arrival=0.3)
+        prefill = _resident(1, remaining=12, output_len=0, arrival=0.2)
+        evicted = dataclass_replace(
+            _resident(2, remaining=34, output_len=0, arrival=0.1),
+            ownership=lsm.OWNERSHIP_WAITING, status="WAITING",
+            preemption_eligible=False, prompt_tokens_processed=0,
+            physical_block_count=0)
+        newest = dataclass_replace(evicted, raw_seq_id=3, request_id="3",
+                                   order_key=(3,), arrival_time=0.4)
+        return lsm.CapturedState(
+            snapshot_id="t", snapshot_time=1.0, scheduler_iteration_id=0,
+            num_pipeline_stages=1, num_running_batches=0, resident_count=2,
+            resident_limit=4, max_model_len=64, block_size=16,
+            total_blocks=32, free_physical_blocks=20, watermark_blocks=0,
+            requests=(decode, prefill, evicted, newest),
+            running_order=(0, 1), arrived_waiting_order=(2, 3))
+
+    def test_ranks_count_later_arrivals(self):
+        self.assertEqual(fls.arrival_ranks(self._captured()),
+                         {2: 3, 1: 2, 0: 1, 3: 0})
+
+    def test_prompt_reward_steps_by_age_and_decodes_are_unchanged(self):
+        cache = {}
+        policy = functools.partial(
+            fls.fixed_load_utility, timing={}, b_max=32, c_max=32,
+            decode_weight=1.0, boost=False, age_order_step=1 / 16,
+            rank_cache=cache)
+        out = lsm.construct_coefficients(self._captured(), policy)
+        self.assertEqual(out[0].decode_utility, 1.0)  # decode: no factor
+        self.assertEqual(out[0].prefill_token_utility, 0.0)
+        self.assertAlmostEqual(out[1].prefill_token_utility, (1 + 2 / 16) / 32)
+        self.assertAlmostEqual(out[2].prefill_token_utility, (1 + 3 / 16) / 32)
+        self.assertAlmostEqual(out[3].prefill_token_utility, 1 / 32)
+        self.assertEqual(list(cache), ["t"])  # ranks computed once
+        self.assertEqual([u.preemption_penalty for u in out],
+                         [1.0, 1.0, 0.0, 0.0])
+
+    def test_step_too_large_for_the_universe_fails(self):
+        policy = functools.partial(
+            fls.fixed_load_utility, timing={}, b_max=32, c_max=32,
+            decode_weight=1.0, boost=False, age_order_step=1 / 3)
+        # 4 requests: spread 1 + 3 * eps must stay below 2.
+        with self.assertRaises(CheckFailure):
+            policy(self._captured(), self._captured().requests[1])
+        failure = lsm.construct_coefficients(self._captured(), policy)
+        self.assertIsInstance(failure, lsm.MappingFailure)
+        self.assertIn("spread", failure.reason)
+
+    def test_options_are_recorded_and_checked(self):
+        lp = fls.policy_config("lp", chunk_size=32, max_num_seqs=8,
+                               prompt_tokens_per_decode=32,
+                               age_order_step=1 / 1024,
+                               reserve_blocks_per_resident=0.5)
+        self.assertEqual((lp["age_order_step"],
+                          lp["reserve_blocks_per_resident"]), (1 / 1024, 0.5))
+        sarathi = fls.policy_config("sarathi", chunk_size=32, max_num_seqs=8,
+                                    reserve_blocks_per_resident=1.0)
+        self.assertEqual(sarathi["reserve_blocks_per_resident"], 1.0)
+        for bad in (dict(age_order_step=0.1), dict(age_order_step=-1.0),
+                    dict(reserve_blocks_per_resident=-1.0)):
+            with self.assertRaises(CheckFailure):
+                fls.policy_config("sarathi", chunk_size=32, max_num_seqs=8,
+                                  **bad)
+
+    def _tight(self, config):
+        workload = fls.make_workload(seed=1, num_requests=4, interval=0.0,
+                                     prompt_range=(30, 30),
+                                     output_range=(40, 40))
+        engine = fls.build_cpu_engine(config, 12)
+        run = fls.run_workload(engine, config, workload, (0.05, 0.02),
+                               label="tight", drain_seconds=10.0)
+        self.assertIsNone(run["failure"])
+        a = fls.analyze_run(run, config)
+        self.assertEqual((a["stop_reason"], a["finished"]), ("drained", 4))
+        self.assertEqual(a["memory_and_pressure"]["output_count_mismatches"],
+                         [])
+        return engine, run, a
+
+    def test_reserve_sets_the_shared_watermark_for_both_policies(self):
+        for policy in fls.POLICIES:
+            base = dict(chunk_size=32, max_num_seqs=8)
+            if policy == "lp":
+                base.update(prompt_tokens_per_decode=32,
+                            age_order_step=1 / 1024)
+            plain = fls.policy_config(policy, **base)
+            reserved = fls.policy_config(policy, **base,
+                                         reserve_blocks_per_resident=1.0)
+            _, _, a0 = self._tight(plain)
+            engine, run, a1 = self._tight(reserved)
+            # 12 blocks: native watermark 0, so the reserve is one block per
+            # resident at decision start.
+            for s in run["steps"]:
+                self.assertIsNotNone(s["watermark_blocks"], policy)
+            self.assertGreater(a1["watermark_blocks"]["max"], 0, policy)
+            self.assertEqual(engine.scheduler.block_manager.watermark_blocks,
+                             0, policy)  # restored after the run
+            self.assertLessEqual(a1["preemptions"], a0["preemptions"], policy)
+            self.assertEqual(a0["watermark_blocks"]["max"], 0, policy)
+
+    def test_oldest_first_lp_drains_under_pressure(self):
+        config = fls.policy_config("lp", chunk_size=32, max_num_seqs=8,
+                                   prompt_tokens_per_decode=32,
+                                   age_order_step=1 / 1024)
+        _, run, a = self._tight(config)
+        self.assertEqual(len(run["clock"].events), 4 * 40)
 
 
 if __name__ == "__main__":

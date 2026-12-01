@@ -22,8 +22,18 @@ token afterward. Decode reward is ``rho * boost`` and prompt-token reward is
 ``--prompt-tokens-per-decode Q``. ``--no-boost`` uses ``boost = 1``. The
 preemption penalty is ``1 + kappa * L_i`` (P07 family), where ``L_i`` is the
 computed context lost by the eviction and ``kappa`` is
-``--discard-penalty-per-token`` (default 0). The study uses one common target
-class.
+``--discard-penalty-per-token`` (default 0). ``--age-order-step eps``
+multiplies the prompt-token reward by ``1 + eps * k_i``, where ``k_i`` counts
+the arrived unfinished requests that arrived after request ``i`` (0 for the
+newest; an evicted request keeps its arrival time). It orders prompt work
+oldest first; ``eps * (n - 1) < 1`` is required so the spread stays below
+the eviction penalty. The study uses one common target class.
+
+Admission reserve. ``--reserve-blocks-per-resident r`` (both policies) sets
+the shared block manager's admission watermark before every decision to
+``h + floor(r * residents)``, where ``h`` is the native watermark and
+residents are the running requests at decision start. Sarathi's admission
+check and the LP watermark row read the same value.
 
 Workload. Seeded Poisson (or fixed-interval) arrivals with uniform prompt
 and output lengths, written to ``workload.json`` with its hash. Requests are
@@ -157,27 +167,38 @@ def workload_hash(workload):
 
 def policy_config(policy, *, chunk_size, max_num_seqs,
                   prompt_tokens_per_decode=None, boost=True,
-                  schedule_delay=0.0, discard_penalty_per_token=0.0):
+                  schedule_delay=0.0, discard_penalty_per_token=0.0,
+                  age_order_step=0.0, reserve_blocks_per_resident=0.0):
     """The matched limits of one run. Unsupported combinations fail.
     ``schedule_delay`` (seconds) adds a busy wait after every nonempty
     ``schedule()`` call: the overhead-matched control.
     ``discard_penalty_per_token`` is ``kappa`` in the LP eviction penalty
-    ``1 + kappa * L_i`` (P07 family)."""
+    ``1 + kappa * L_i`` (P07 family). ``age_order_step`` is the LP
+    oldest-first step ``eps``; ``reserve_blocks_per_resident`` is the
+    admission reserve ``r`` of both policies (module docstring)."""
     check(policy in POLICIES, f"unknown policy {policy!r}")
     check(isinstance(schedule_delay, (int, float)) and schedule_delay >= 0,
           "schedule_delay must be non-negative")
     kappa = discard_penalty_per_token
     check(isinstance(kappa, (int, float)) and not isinstance(kappa, bool)
           and kappa >= 0, "discard_penalty_per_token must be non-negative")
+    for name, value in (("age_order_step", age_order_step),
+                        ("reserve_blocks_per_resident",
+                         reserve_blocks_per_resident)):
+        check(isinstance(value, (int, float)) and not isinstance(value, bool)
+              and value >= 0, f"{name} must be non-negative")
     check(isinstance(chunk_size, int) and chunk_size > 0, "chunk_size")
     check(isinstance(max_num_seqs, int) and 0 < max_num_seqs < chunk_size,
           f"max_num_seqs ({max_num_seqs}) must be positive and below "
           f"chunk_size ({chunk_size}) so Sarathi stays within its budget")
     config = dict(policy=policy, chunk_size=chunk_size,
                   max_num_seqs=max_num_seqs,
-                  schedule_delay_seconds=float(schedule_delay))
+                  schedule_delay_seconds=float(schedule_delay),
+                  reserve_blocks_per_resident=float(
+                      reserve_blocks_per_resident))
     if policy == "sarathi":
-        check(prompt_tokens_per_decode is None and boost and kappa == 0,
+        check(prompt_tokens_per_decode is None and boost and kappa == 0
+              and age_order_step == 0,
               "LP coefficient options do not apply to Sarathi")
         config.update(fcfs=True, enable_dynamic_chunking_schedule=False)
     else:
@@ -188,7 +209,8 @@ def policy_config(policy, *, chunk_size, max_num_seqs,
                       prompt_tokens_per_decode=float(q),
                       decode_weight=float(q) / chunk_size, boost=bool(boost),
                       batch_forecast=0.0, preemption_penalty=1.0,
-                      discard_penalty_per_token=float(kappa))
+                      discard_penalty_per_token=float(kappa),
+                      age_order_step=float(age_order_step))
     return config
 
 
@@ -202,12 +224,24 @@ def discarded_tokens(request):
     return request.prompt_tokens_processed
 
 
+def arrival_ranks(captured):
+    """``k_i`` of the oldest-first step: the number of captured (arrived,
+    unfinished) requests that arrived after request ``i``, by arrival time
+    and then sequence ID. 0 is the newest."""
+    order = sorted(captured.requests,
+                   key=lambda r: (r.arrival_time, r.raw_seq_id))
+    n = len(order)
+    return {r.raw_seq_id: n - 1 - pos for pos, r in enumerate(order)}
+
+
 def fixed_load_utility(captured, request, *, timing, b_max, c_max,
-                       decode_weight, boost, discard_penalty_per_token=0.0):
+                       decode_weight, boost, discard_penalty_per_token=0.0,
+                       age_order_step=0.0, rank_cache=None):
     """Study coefficient policy: decode ``decode_weight * boost``, prompt
-    token ``boost / K``, penalty ``1 + kappa * L_i`` (0 for an ineligible
-    term). With ``boost`` False the boost is 1. Pure; reads only immutable
-    inputs."""
+    token ``boost / K * (1 + eps * k_i)``, penalty ``1 + kappa * L_i`` (0 for
+    an ineligible term). With ``boost`` False the boost is 1; ``eps`` is
+    ``age_order_step`` and ``k_i`` is ``arrival_ranks``. ``rank_cache`` (a
+    dict) memoizes the ranks per snapshot. Reads only immutable inputs."""
     import lpserve_state_mapping as lsm
     if boost:
         base = lsm.soft_slo_timed_utility(
@@ -219,9 +253,20 @@ def fixed_load_utility(captured, request, *, timing, b_max, c_max,
     penalty = base.preemption_penalty
     if penalty > 0:
         penalty += discard_penalty_per_token * discarded_tokens(request)
+    prefill = base.prefill_token_utility
+    if age_order_step and prefill > 0:
+        cache = {} if rank_cache is None else rank_cache
+        ranks = cache.get(captured.snapshot_id)
+        if ranks is None:
+            check(age_order_step * (len(captured.requests) - 1) < 1,
+                  f"age_order_step {age_order_step} with "
+                  f"{len(captured.requests)} requests gives a reward "
+                  "spread of 2 or more")
+            ranks = cache[captured.snapshot_id] = arrival_ranks(captured)
+        prefill *= 1 + age_order_step * ranks[request.raw_seq_id]
     return lsm.RequestUtility(
         decode_utility=base.decode_utility * decode_weight,
-        prefill_token_utility=base.prefill_token_utility,
+        prefill_token_utility=prefill,
         preemption_penalty=penalty)
 
 
@@ -254,10 +299,22 @@ class SchedulingRecorder:
         self._restore = []
         native_schedule = scheduler.schedule
         delay = config.get("schedule_delay_seconds", 0.0)
+        reserve = config.get("reserve_blocks_per_resident", 0.0)
+        manager = scheduler.block_manager
+        base_watermark = manager.watermark_blocks
+        if reserve:
+            self._set(manager, "watermark_blocks", base_watermark)
 
         def schedule():
             start = time.perf_counter()
             outputs = None
+            if reserve:
+                # Shared admission reserve: read by Sarathi's can_allocate
+                # and by the LP mapper and precommit validation alike.
+                manager.watermark_blocks = base_watermark + int(
+                    reserve * len(scheduler.running))
+            if self.current is not None:
+                self.current["watermark_blocks"] = manager.watermark_blocks
             try:
                 outputs = native_schedule()
                 if delay and outputs.scheduled_seq_metadata_list:
@@ -291,7 +348,9 @@ class SchedulingRecorder:
                 c_max=config["c_max"], decode_weight=config["decode_weight"],
                 boost=config["boost"],
                 discard_penalty_per_token=config.get(
-                    "discard_penalty_per_token", 0.0))
+                    "discard_penalty_per_token", 0.0),
+                age_order_step=config.get("age_order_step", 0.0),
+                rank_cache={})
             self._add("coefficient_hook", time.perf_counter() - start)
             return policy
         self._set(scheduler, "_coefficient_policy", hook)
@@ -324,7 +383,8 @@ class SchedulingRecorder:
     def begin(self, keep_problem=False):
         self.keep_problem = keep_problem
         self.current = dict(schedule_seconds=None, stages={}, problem=None,
-                            outputs=None, added_delay_seconds=0.0)
+                            outputs=None, added_delay_seconds=0.0,
+                            watermark_blocks=None)
 
     def end(self):
         record, self.current = self.current, None
@@ -458,6 +518,7 @@ def run_workload(engine, config, workload, targets, *, label,
                         free_blocks=(scheduler.block_manager
                                      .get_num_free_gpu_blocks()),
                         added_delay_seconds=record["added_delay_seconds"],
+                        watermark_blocks=record["watermark_blocks"],
                         # Context length of each victim (prompt plus
                         # outputs, merged by recomputation).
                         victim_context={
@@ -514,6 +575,26 @@ def _stats(values):
                 p99=pilot.nearest_rank(values, 0.99), max=max(values))
 
 
+def tail_metrics(rows, cutoff):
+    """Observed TTFT percentiles and the per-stream largest gap between
+    verified tokens (events after ``cutoff`` excluded)."""
+    ttft, max_gap = [], []
+    for r in rows:
+        within = [t for t in r["event_times"] if t <= cutoff]
+        if within:
+            ttft.append(within[0] - r["arrival_time"])
+        gaps = [b - a for a, b in zip(within, within[1:])]
+        if gaps:
+            max_gap.append(max(gaps))
+
+    def pct(values):
+        if not values:
+            return None
+        return {f"p{int(q * 100)}": pilot.nearest_rank(values, q)
+                for q in (0.5, 0.9, 0.99)} | dict(max=max(values))
+    return dict(ttft_seconds=pct(ttft), stream_max_gap_seconds=pct(max_gap))
+
+
 def analyze_run(run, config):
     """Service, batch-mix, scheduling-time, and memory summaries."""
     clock = run["clock"]
@@ -555,6 +636,9 @@ def analyze_run(run, config):
         unfinished=len(run["cohort"]) - finished, preemptions=preemptions,
         decisions=len(run["steps"]), empty_decisions=len(run["steps"]) - n,
         latency_by_class=latency["by_class"],
+        tail=tail_metrics(rows, run["cutoff"]),
+        watermark_blocks=_stats([s.get("watermark_blocks")
+                                 for s in run["steps"]]),
         events_after_cutoff=len(latency["events_after_cutoff"]),
         batch_mix=dict(
             nonempty=n,
@@ -803,6 +887,11 @@ def parse_args(argv=None):
                    "(overhead-matched control)")
     p.add_argument("--discard-penalty-per-token", type=float, default=0.0,
                    help="LP: kappa in the eviction penalty 1 + kappa * L_i")
+    p.add_argument("--age-order-step", type=float, default=0.0,
+                   help="LP: eps in the oldest-first prompt-token factor "
+                   "1 + eps * k_i")
+    p.add_argument("--reserve-blocks-per-resident", type=float, default=0.0,
+                   help="both: admission watermark h + floor(r * residents)")
     p.add_argument("--num-gpu-blocks", type=int,
                    help="GPU: initialize this many cache blocks instead of "
                    "the profiled capacity (cache-pressure diagnostic)")
@@ -860,7 +949,9 @@ def main(argv=None):
             prompt_tokens_per_decode=args.prompt_tokens_per_decode,
             boost=not args.no_boost,
             schedule_delay=args.schedule_delay_ms / 1000.0,
-            discard_penalty_per_token=args.discard_penalty_per_token)
+            discard_penalty_per_token=args.discard_penalty_per_token,
+            age_order_step=args.age_order_step,
+            reserve_blocks_per_resident=args.reserve_blocks_per_resident)
         targets = (args.ttft_target, args.tbt_target)
         check(all(t > 0 for t in targets), "targets must be positive")
         gen = dict(num_requests=args.num_requests, rate=args.rate,
