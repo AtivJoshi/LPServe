@@ -399,6 +399,37 @@ class LPRelaxationSchedulerTest(unittest.TestCase):
             {"smoke-prefill": "prefill:2", "smoke-decode": "decode"})
         self.assertEqual(result.plan.free_blocks_before_decodes, 1)
 
+    def test_revalidating_the_same_problem_reuses_the_result(self):
+        # One live decision validates its immutable problem three times
+        # (mapper, solve_and_extract, precommit). The same object, or its
+        # canonical result, reuses the last success; anything else is
+        # validated in full, and failures are never reused.
+        prob = lrs._smoke_problem()
+        reversed_prob = dataclasses.replace(
+            prob, requests=tuple(reversed(prob.requests)))
+        calls = []
+        native = lrs._validate_problem_or_raise
+
+        def counting(p):
+            calls.append(p)
+            return native(p)
+        with mock.patch.object(lrs, "_validate_problem_or_raise", counting):
+            lrs._last_validated = None
+            canonical = lrs.validate_problem(reversed_prob)
+            self.assertIs(lrs.validate_problem(reversed_prob), canonical)
+            self.assertIs(lrs.validate_problem(canonical), canonical)
+            self.assertEqual(len(calls), 1)
+            equal_copy = dataclasses.replace(reversed_prob)
+            self.assertEqual(lrs.validate_problem(equal_copy), canonical)
+            self.assertEqual(len(calls), 2)
+            bad = dataclasses.replace(prob, b_max=0)
+            self.assertIsInstance(lrs.validate_problem(bad), lrs.Failure)
+            self.assertIsInstance(lrs.validate_problem(bad), lrs.Failure)
+            self.assertEqual(len(calls), 4)
+        self.assertEqual(
+            actions(lrs.solve_and_extract(canonical).plan),
+            actions(lrs.solve_and_extract(reversed_prob).plan))
+
     def test_obsolete_fields_removed_without_compatibility(self):
         problem_fields = {f.name for f in dataclasses.fields(lrs.LPProblem)}
         request_fields = {f.name for f in dataclasses.fields(lrs.RequestInput)}

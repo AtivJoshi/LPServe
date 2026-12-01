@@ -569,14 +569,29 @@ def _validate_problem_or_raise(problem):
     return dataclasses.replace(problem, requests=ordered)
 
 
+# The last successfully validated (input, canonical) pair. ``LPProblem`` and
+# every field it holds are immutable, so revalidating the same object gives
+# the same canonical problem. One live decision validates its problem in the
+# mapper, in ``solve_and_extract``, and before mutation; the identity check
+# lets the later two reuse the first result. Any other object is validated
+# in full.
+_last_validated = None
+
+
 def validate_problem(problem):
     """Return the canonical problem (requests sorted ascending by order_key)
     or a ``Failure``. Later stages require this canonical form."""
+    global _last_validated
+    last = _last_validated
+    if last is not None and (problem is last[0] or problem is last[1]):
+        return last[1]
     try:
-        return _validate_problem_or_raise(problem)
+        canonical = _validate_problem_or_raise(problem)
     except _InputError as err:
         return _fail(problem, STAGE_INPUT, OUTCOME_INVALID, err.category,
                      err.reason)
+    _last_validated = (problem, canonical)
+    return canonical
 
 
 # ---------------------------------------------------------------------------

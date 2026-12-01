@@ -581,6 +581,30 @@ class OldestFirstAndReserveTest(unittest.TestCase):
             self.assertLessEqual(a1["preemptions"], a0["preemptions"], policy)
             self.assertEqual(a0["watermark_blocks"]["max"], 0, policy)
 
+    def test_validation_reuse_leaves_decisions_unchanged(self):
+        workload = fls.make_workload(seed=1, num_requests=4, interval=0.0,
+                                     prompt_range=(30, 30),
+                                     output_range=(40, 40))
+        traces = {}
+        native = lrs.validate_problem
+        for reuse in (True, False):
+            config = fls.policy_config("lp", chunk_size=32, max_num_seqs=8,
+                                       prompt_tokens_per_decode=32,
+                                       validation_reuse=reuse)
+            self.assertEqual(config["validation_reuse"], reuse)
+            engine = fls.build_cpu_engine(config, 12)
+            run = fls.run_workload(engine, config, workload, (0.05, 0.02),
+                                   label=f"reuse{reuse}", drain_seconds=10.0)
+            self.assertIsNone(run["failure"])
+            self.assertIs(lrs.validate_problem, native)  # restored
+            traces[reuse] = [(s["scheduled"], s["preempted"])
+                             for s in run["steps"]]
+        self.assertTrue(any(p for _, p in traces[True]))  # evictions occur
+        self.assertEqual(traces[True], traces[False])
+        with self.assertRaises(CheckFailure):
+            fls.policy_config("sarathi", chunk_size=32, max_num_seqs=8,
+                              validation_reuse=False)
+
     def test_oldest_first_lp_drains_under_pressure(self):
         config = fls.policy_config("lp", chunk_size=32, max_num_seqs=8,
                                    prompt_tokens_per_decode=32,

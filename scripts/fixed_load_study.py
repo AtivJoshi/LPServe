@@ -47,7 +47,10 @@ the total scheduling time of both policies. For the LP scheduler, wrappers
 on the module-level stage functions split it into state capture, reward
 calculation, problem build, solve, whole-action selection, precommit
 validation, and plan application. The wrappers add a few microseconds per
-decision to the LP total.
+decision to the LP total. ``--no-validation-reuse`` makes the planner
+revalidate its immutable problem at each of its three stages, as before the
+reuse in ``lp_relaxation_scheduler.validate_problem``; decisions are the
+same either way.
 
 GPU run, from the repository root, on an allocated node:
 
@@ -168,14 +171,17 @@ def workload_hash(workload):
 def policy_config(policy, *, chunk_size, max_num_seqs,
                   prompt_tokens_per_decode=None, boost=True,
                   schedule_delay=0.0, discard_penalty_per_token=0.0,
-                  age_order_step=0.0, reserve_blocks_per_resident=0.0):
+                  age_order_step=0.0, reserve_blocks_per_resident=0.0,
+                  validation_reuse=True):
     """The matched limits of one run. Unsupported combinations fail.
     ``schedule_delay`` (seconds) adds a busy wait after every nonempty
     ``schedule()`` call: the overhead-matched control.
     ``discard_penalty_per_token`` is ``kappa`` in the LP eviction penalty
     ``1 + kappa * L_i`` (P07 family). ``age_order_step`` is the LP
     oldest-first step ``eps``; ``reserve_blocks_per_resident`` is the
-    admission reserve ``r`` of both policies (module docstring)."""
+    admission reserve ``r`` of both policies (module docstring).
+    ``validation_reuse`` False makes the LP planner revalidate its problem at
+    every stage, as before the reuse (planning-time control)."""
     check(policy in POLICIES, f"unknown policy {policy!r}")
     check(isinstance(schedule_delay, (int, float)) and schedule_delay >= 0,
           "schedule_delay must be non-negative")
@@ -198,8 +204,8 @@ def policy_config(policy, *, chunk_size, max_num_seqs,
                       reserve_blocks_per_resident))
     if policy == "sarathi":
         check(prompt_tokens_per_decode is None and boost and kappa == 0
-              and age_order_step == 0,
-              "LP coefficient options do not apply to Sarathi")
+              and age_order_step == 0 and validation_reuse,
+              "LP options do not apply to Sarathi")
         config.update(fcfs=True, enable_dynamic_chunking_schedule=False)
     else:
         q = prompt_tokens_per_decode
@@ -210,7 +216,8 @@ def policy_config(policy, *, chunk_size, max_num_seqs,
                       decode_weight=float(q) / chunk_size, boost=bool(boost),
                       batch_forecast=0.0, preemption_penalty=1.0,
                       discard_penalty_per_token=float(kappa),
-                      age_order_step=float(age_order_step))
+                      age_order_step=float(age_order_step),
+                      validation_reuse=bool(validation_reuse))
     return config
 
 
@@ -354,6 +361,13 @@ class SchedulingRecorder:
             self._add("coefficient_hook", time.perf_counter() - start)
             return policy
         self._set(scheduler, "_coefficient_policy", hook)
+        if not config.get("validation_reuse", True):
+            native_validate = lrs.validate_problem
+
+            def validate_without_reuse(problem):
+                lrs._last_validated = None
+                return native_validate(problem)
+            self._set(lrs, "validate_problem", validate_without_reuse)
         for module, name in LP_STAGE_FUNCTIONS:
             self._time(modules[module], name)
 
@@ -892,6 +906,9 @@ def parse_args(argv=None):
                    "1 + eps * k_i")
     p.add_argument("--reserve-blocks-per-resident", type=float, default=0.0,
                    help="both: admission watermark h + floor(r * residents)")
+    p.add_argument("--no-validation-reuse", action="store_true",
+                   help="LP: revalidate the problem at every stage "
+                   "(planning-time control)")
     p.add_argument("--num-gpu-blocks", type=int,
                    help="GPU: initialize this many cache blocks instead of "
                    "the profiled capacity (cache-pressure diagnostic)")
@@ -951,7 +968,8 @@ def main(argv=None):
             schedule_delay=args.schedule_delay_ms / 1000.0,
             discard_penalty_per_token=args.discard_penalty_per_token,
             age_order_step=args.age_order_step,
-            reserve_blocks_per_resident=args.reserve_blocks_per_resident)
+            reserve_blocks_per_resident=args.reserve_blocks_per_resident,
+            validation_reuse=not args.no_validation_reuse)
         targets = (args.ttft_target, args.tbt_target)
         check(all(t > 0 for t in targets), "targets must be positive")
         gen = dict(num_requests=args.num_requests, rate=args.rate,
