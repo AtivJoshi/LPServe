@@ -367,6 +367,129 @@ oldest-first LP with `r = 0.5` and `r = 1`; Sarathi with `r = 1`. Full cache
 (no reserve arms), 690 and 517 blocks, seeds 101–103: 54 runs. The driver now
 also reports TTFT p50/p90/p99 and each stream's largest gap.
 
+### Steps 1–2 results (job 2508029, `59a1e33`)
+
+Slurm job 2508029 on `gpu052`: 53 of 54 runs exited 0. Run
+`lp_oldest_r05_b690_s102` failed before serving because the distributed
+setup port was already in use (errno 98). Decision: rerun only that run at
+the same commit (job 2511001, `gpu048`, exit 0). Every run passed the
+driver's checks, including the output-count check. Compare arms only within
+this job; the node differs from earlier jobs. TTFT percentiles below pool
+all requests of the three seeds. "Late" is the share of streams with a gap
+over the 104 ms target.
+
+| Cache | Arm | TTFT miss | p50 | p90 | p99 | Evictions | Late | Planning |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| full | Sarathi | 41.1% | 0.29 s | 0.65 s | 1.03 s | 0 | 8.5% | 0.08 ms |
+| full | delayed Sarathi | 58.5% | 0.40 s | 0.89 s | 1.38 s | 0 | 9.2% | 4.19 ms |
+| full | tuned LP | 49.1% | 0.33 s | 1.28 s | 2.93 s | 0 | 0% | 4.56 ms |
+| full | oldest-first LP | 60.2% | 0.41 s | 1.02 s | 1.65 s | 0 | 0% | 4.53 ms |
+| 690 | Sarathi | 74.0% | 0.80 s | 2.49 s | 3.30 s | 14 | 14.5% | 0.07 ms |
+| 690 | Sarathi, `r = 1` | 75.1% | 0.85 s | 2.59 s | 3.34 s | 0 | 12.2% | 0.07 ms |
+| 690 | delayed Sarathi | 88.9% | 2.66 s | 5.70 s | 7.10 s | 18 | 15.4% | 5.38 ms |
+| 690 | tuned LP | 61.3% | 0.46 s | 6.91 s | 16.18 s | 37 | 5.7% | 5.37 ms |
+| 690 | oldest-first LP | 80.7% | 1.20 s | 8.69 s | 14.18 s | 64 | 7.3% | 5.76 ms |
+| 690 | oldest-first LP, `r = 0.5` | 84.2% | 1.64 s | 6.34 s | 8.99 s | 2 | 1.7% | 5.50 ms |
+| 690 | oldest-first LP, `r = 1` | 83.7% | 1.61 s | 6.14 s | 7.99 s | 0 | 1.4% | 5.38 ms |
+| 517 | Sarathi | 88.5% | 2.87 s | 6.38 s | 7.72 s | 28 | 13.0% | 0.06 ms |
+| 517 | Sarathi, `r = 1` | 89.3% | 2.87 s | 6.26 s | 7.64 s | 0 | 10.5% | 0.06 ms |
+| 517 | delayed Sarathi | 92.4% | 6.08 s | 11.73 s | 13.85 s | 34 | 14.6% | 6.17 ms |
+| 517 | tuned LP | 66.1% | 0.75 s | 15.64 s | 27.39 s | 62 | 7.7% | 6.36 ms |
+| 517 | oldest-first LP | 82.3% | 2.02 s | 16.59 s | 27.41 s | 103 | 9.8% | 6.66 ms |
+| 517 | oldest-first LP, `r = 0.5` | 88.2% | 2.79 s | 13.33 s | 19.37 s | 20 | 3.9% | 6.36 ms |
+| 517 | oldest-first LP, `r = 1` | 86.8% | 3.51 s | 13.02 s | 16.50 s | 2 | 2.0% | 6.36 ms |
+
+Findings:
+
+- At full cache, oldest-first order cut LP's TTFT p99 from 2.93 s to 1.65 s
+  and p90 from 1.28 s to 1.02 s. It is close to delayed Sarathi (p99
+  1.38 s; per seed 0.86/1.72/1.40 s vs. 0.85/1.38/1.56 s). It raised the
+  miss rate and median, as the simulation predicted: the tail moved ahead
+  of the median.
+- Under memory pressure, order alone did not help: oldest-first LP evicted
+  more (64 and 103) and kept a long tail. With the reserve `r = 1`, LP
+  nearly stopped evicting (0 and 2) and its p99 fell to 7.99 s at 690 blocks
+  (delayed Sarathi 7.10 s) and 16.50 s at 517 (13.85 s). Its miss rate stays
+  below delayed Sarathi's (83.7% vs. 88.9%, 86.8% vs. 92.4%), and its late
+  streams are far fewer (1.4% vs. 15.4%, 2.0% vs. 14.6%).
+- `r = 1` beat `r = 0.5` on p99 at both sizes (7.99 vs. 8.99 s; 16.50 vs.
+  19.37 s) and in all three seeds at 517 blocks. **Decision: the final LP
+  configuration is tuned LP with `eps = 1/1024` and `r = 1`.**
+- The reserve removed Sarathi's evictions too, with no tail change (p99
+  3.34 vs. 3.30 s, 7.64 vs. 7.72 s).
+- LP planning still costs 0.3–0.5 ms per batch more than the busy wait in
+  delayed Sarathi (for example 4.53 vs. 4.19 ms at full cache), which
+  remains a source of difference.
+- Sarathi's late streams at full cache come from one stall of about 0.3 s
+  per run that hits 17–31 streams at once, never seen in LP runs. Under
+  pressure Sarathi shows one or two such stalls per run, even with no
+  evictions (`r = 1`). The cause is not investigated. LP's gap advantage at
+  full cache is therefore not a scheduling result.
+- Native Sarathi, without the planning delay, remains well ahead of every LP
+  arm on the TTFT tail.
+
+### Step 3: planning time (`f847315`, job 2511057 at `006cac8`)
+
+A CPU profile (120 requests, 700 blocks) showed that each decision validates
+the same immutable LP problem three times: in the mapper, in
+`solve_and_extract`, and in precommit. Change: `validate_problem` returns the
+earlier result when it is given the same problem object or its canonical
+form. Failures are never cached, an equal but distinct problem is validated
+again, and precommit still checks the live state and the plan in full. This
+cut planning from 4.41 to 3.93 ms per batch in the profile. Decisions were
+identical with and without the reuse in 2,707 CPU decisions over five
+settings, including evictions. `--no-validation-reuse` restores the old path
+for comparison.
+
+Not done, recorded as proposals: building validation messages only on
+failure (about 0.1 ms in the profile); passing a sparse matrix to the solver
+or calling HiGHS directly (changes the D-11 solver adapter); overlapping
+planning with GPU execution (an architecture change). The solve itself
+(about 2 ms, mostly inside HiGHS) cannot shrink without changing the LP.
+
+Unity job 2511057 (`scripts/fixed_load_planning_time.sbatch`, `gpu048`,
+36/36 runs exit 0, all checks passed) ran Sarathi, delayed Sarathi (same
+delays as before), the final LP configuration, and the same with
+`--no-validation-reuse`, at three cache sizes and seeds 101–103.
+
+| Cache | Arm | TTFT miss | p50 | p90 | p99 | Evictions | Late | Planning |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| full | Sarathi | 43.5% | 0.31 s | 0.69 s | 1.05 s | 0 | 8.5% | 0.08 ms |
+| full | delayed Sarathi | 61.7% | 0.42 s | 0.94 s | 1.43 s | 0 | 9.5% | 4.19 ms |
+| full | final LP, no reuse | 63.0% | 0.44 s | 1.03 s | 1.54 s | 0 | 0% | 4.55 ms |
+| full | final LP | 61.7% | 0.42 s | 0.99 s | 1.51 s | 0 | 0% | 4.06 ms |
+| 690 | Sarathi | 76.6% | 0.95 s | 2.97 s | 3.90 s | 15 | 13.5% | 0.07 ms |
+| 690 | delayed Sarathi | 89.2% | 2.67 s | 5.88 s | 7.27 s | 16 | 15.1% | 5.38 ms |
+| 690 | final LP, no reuse | 84.2% | 1.69 s | 5.74 s | 9.30 s | 0 | 1.7% | 5.28 ms |
+| 690 | final LP | 82.9% | 1.49 s | 5.43 s | 8.01 s | 0 | 1.7% | 4.70 ms |
+| 517 | Sarathi | 88.8% | 2.94 s | 6.58 s | 7.90 s | 26 | 13.3% | 0.06 ms |
+| 517 | delayed Sarathi | 92.2% | 5.84 s | 11.46 s | 13.86 s | 33 | 14.3% | 6.17 ms |
+| 517 | final LP, no reuse | 88.0% | 4.14 s | 12.24 s | 15.91 s | 2 | 2.2% | 6.41 ms |
+| 517 | final LP | 88.2% | 3.49 s | 11.81 s | 14.80 s | 3 | 2.2% | 5.60 ms |
+
+Findings:
+
+- Validation reuse cut LP planning by 0.49, 0.58, and 0.81 ms per batch
+  (11–13%). Whole-action selection and precommit validation shrank; the
+  solve did not change. LP planning is now below delayed Sarathi's busy wait
+  at every cache size.
+- With the reuse, LP's TTFT p99 improved in 8 of 9 seed and cache pairs
+  (pooled 1.54 → 1.51 s, 9.30 → 8.01 s, 15.91 → 14.80 s). Decisions are
+  unchanged by construction; the gain comes from shorter batches.
+- Final LP against delayed Sarathi: at full cache, miss 61.7% vs. 61.7%,
+  p90 0.99 vs. 0.94 s, p99 1.51 vs. 1.43 s. At 690 blocks, lower miss
+  (82.9% vs. 89.2%), lower p90 (5.43 vs. 5.88 s), higher p99 (8.01 vs.
+  7.27 s). At 517, lower miss (88.2% vs. 92.2%), p90 11.81 vs. 11.46 s, p99
+  14.80 vs. 13.86 s. LP evicted almost never (0–3 against 16–33) and had far
+  fewer late streams (1.7–2.2% against 14–15%).
+- Native Sarathi is still far ahead on the tail (p99 1.05, 3.90, 7.90 s),
+  because it pays almost no planning time.
+- Variation between jobs is about as large as some arm differences. The same
+  LP configuration without reuse had p99 7.99 s at 690 blocks in job 2508029
+  (`gpu052`) and 9.30 s here (`gpu048`). Compare arms within one job.
+- The single all-stream stall in Sarathi runs appears again (17, 17, and 31
+  streams at full cache) and never in LP runs.
+
 ## Stopping point
 
 Stop after reporting the fixed-load comparison, paired planning timings, and
