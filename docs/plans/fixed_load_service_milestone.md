@@ -490,6 +490,39 @@ Findings:
 - The single all-stream stall in Sarathi runs appears again (17, 17, and 31
   streams at full cache) and never in LP runs.
 
+## Load sweep (approved 2026-12-05)
+
+Question: below 8 requests/s, how do LP and Sarathi compare, and at what load
+do LP and overhead-matched Sarathi return to the 5–50% first-token miss band?
+Correction to the 2026-12-01 report: 8 requests/s is not overloaded for
+native Sarathi. Calibration found it stable (no TTFT growth across arrival
+quarters) with 37–43% misses. LP and delayed Sarathi miss 58–63% there.
+Growth was seen at 12 requests/s; 9–11 were not measured.
+
+Decisions (user approved the defaults on 2026-12-05):
+
+- Rates 4, 5, 6, 7, and 8 requests/s at the full cache only. Seeds 101–103
+  with 256 requests. One seed gives the same requests at every rate; only
+  the arrival gaps scale, by `8 / rate` (now covered by a CPU test).
+- Targets stay at 336 ms and 104 ms, so a miss means the same at every rate.
+- Arms: Sarathi; the final LP configuration (oldest-first, `r = 1`,
+  validation reuse; the reserve has no effect at the full cache); tuned LP
+  (equal prompt rewards), to see whether prompt order matters below
+  saturation; delayed Sarathi. Boost-on LP is excluded.
+- Delayed Sarathi's busy wait equals the final LP's mean scheduling time per
+  nonempty decision minus native Sarathi's, measured in the same job for the
+  same rate and seed. Its scheduling time per decision then matches LP's.
+  Sarathi and the final LP run first for each point, so arm order is fixed
+  within a point; the rate order rotates per seed.
+- The driver now reports the median TTFT for each arrival quarter (the
+  calibration's stability rule) and the mean scheduling time per nonempty
+  decision.
+- No capacity criterion is chosen. The report gives the curves and,
+  provisionally, the rates at which each arm crosses 5%, 10%, and 50%
+  misses.
+
+Job: `scripts/fixed_load_rate_sweep.sbatch`, 60 runs.
+
 ## Stopping point
 
 Stop after reporting the fixed-load comparison, paired planning timings, and

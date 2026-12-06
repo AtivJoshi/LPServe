@@ -99,6 +99,42 @@ class WorkloadTest(unittest.TestCase):
         with self.assertRaises(CheckFailure):
             fls.make_workload(seed=1, num_requests=4)
 
+    def test_rates_share_requests_and_scale_arrival_gaps(self):
+        # The rate sweep relies on this: one seed gives the same requests at
+        # every rate, with arrival times scaled by the rate ratio.
+        fast = fls.make_workload(seed=101, num_requests=40, rate=8.0)
+        slow = fls.make_workload(seed=101, num_requests=40, rate=5.0)
+        for a, b in zip(fast["requests"], slow["requests"]):
+            self.assertEqual((a["prompt_len"], a["max_tokens"],
+                              a["prompt_token_ids"]),
+                             (b["prompt_len"], b["max_tokens"],
+                              b["prompt_token_ids"]))
+            self.assertAlmostEqual(b["arrival_offset"],
+                                   a["arrival_offset"] * 8.0 / 5.0)
+
+
+class ArrivalQuarterTest(unittest.TestCase):
+
+    def test_quarters_follow_arrival_order_and_count_unobserved(self):
+        rows = [dict(name=f"r{i}", arrival_time=float(i),
+                     event_times=[float(i) + 0.1 * (i + 1)])
+                for i in range(8)]
+        rows[7]["event_times"] = [100.0]  # after the cutoff
+        rows.reverse()
+        quarters = fls.ttft_by_arrival_quarter(rows, cutoff=50.0)
+        self.assertEqual([q["requests"] for q in quarters], [2, 2, 2, 2])
+        self.assertEqual([q["unobserved"] for q in quarters], [0, 0, 0, 1])
+        expected = [0.15, 0.35, 0.55, 0.7]
+        for q, e in zip(quarters, expected):
+            self.assertAlmostEqual(q["median"], e)
+
+    def test_uneven_and_empty_groups(self):
+        rows = [dict(name=f"r{i}", arrival_time=float(i), event_times=[])
+                for i in range(3)]
+        quarters = fls.ttft_by_arrival_quarter(rows, cutoff=10.0)
+        self.assertEqual(sum(q["requests"] for q in quarters), 3)
+        self.assertTrue(all(q["median"] is None for q in quarters))
+
 
 class ConfigTest(unittest.TestCase):
 
@@ -474,6 +510,10 @@ class LiveCpuTest(unittest.TestCase):
             self.assertEqual(set(tail["ttft_seconds"]),
                              {"p50", "p90", "p99", "max"})
             self.assertIsNotNone(tail["stream_max_gap_seconds"])
+            self.assertEqual(len(tail["ttft_by_arrival_quarter"]), 4)
+            nonempty = summary["analysis"]["nonempty_scheduling_seconds"]
+            self.assertEqual(nonempty["count"],
+                             summary["analysis"]["batch_mix"]["nonempty"])
 
 
 class OldestFirstAndReserveTest(unittest.TestCase):
@@ -588,9 +628,11 @@ class OldestFirstAndReserveTest(unittest.TestCase):
         traces = {}
         native = lrs.validate_problem
         for reuse in (True, False):
+            # Boost off: the boost reads wall-clock time, so with it on the
+            # two runs could differ for reasons unrelated to validation.
             config = fls.policy_config("lp", chunk_size=32, max_num_seqs=8,
                                        prompt_tokens_per_decode=32,
-                                       validation_reuse=reuse)
+                                       boost=False, validation_reuse=reuse)
             self.assertEqual(config["validation_reuse"], reuse)
             engine = fls.build_cpu_engine(config, 12)
             run = fls.run_workload(engine, config, workload, (0.05, 0.02),

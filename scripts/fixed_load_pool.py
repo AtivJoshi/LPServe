@@ -1,7 +1,8 @@
 """Pool fixed-load runs by arm and cache across seeds.
 
 Usage: fixed_load_pool.py SUMMARY_DIR OUTPUT_JSON [PER_REQUEST_DIR]
-Labels are ARM_CACHE_sSEED (CACHE = full | bNNN). Prints one row per arm and
+Labels are ARM_POINT_sSEED, where POINT is a cache (full | bNNN) or a rate
+(rateN). Prints one row per arm and
 cache and writes the rows to OUTPUT_JSON.
 TTFT percentiles pool every request of the three seeds when per-request
 files are given (PER_REQUEST_DIR/LABEL/per_request.json); otherwise they are
@@ -29,12 +30,12 @@ def nearest(values, q):
 groups = defaultdict(list)
 for f in sorted(glob.glob(os.path.join(summ, "*.summary.json"))):
     label = os.path.basename(f)[:-len(".summary.json")]
-    m = re.match(r"(.+)_(full|b\d+)_s(\d+)$", label)
+    m = re.match(r"(.+)_(full|b\d+|rate\d+)_s(\d+)$", label)
     if not m:
         continue
     groups[(m.group(2), m.group(1))].append((label, json.load(open(f))))
 
-order = ["full", "b690", "b517"]
+order = ["full", "b690", "b517"] + [f"rate{r}" for r in range(1, 33)]
 rows = []
 for (cache, arm), runs in sorted(groups.items(), key=lambda k: (order.index(k[0][0]) if k[0][0] in order else 9, k[0][1])):
     ok = all(d["validation_passed"] for _, d in runs)

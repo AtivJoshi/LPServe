@@ -606,7 +606,29 @@ def tail_metrics(rows, cutoff):
             return None
         return {f"p{int(q * 100)}": pilot.nearest_rank(values, q)
                 for q in (0.5, 0.9, 0.99)} | dict(max=max(values))
-    return dict(ttft_seconds=pct(ttft), stream_max_gap_seconds=pct(max_gap))
+    return dict(ttft_seconds=pct(ttft), stream_max_gap_seconds=pct(max_gap),
+                ttft_by_arrival_quarter=ttft_by_arrival_quarter(rows, cutoff))
+
+
+def ttft_by_arrival_quarter(rows, cutoff):
+    """Split the requests into four arrival-order groups of near-equal size
+    (stability check: TTFT should not grow through the run). Each group
+    reports its observed median TTFT, the number of requests, and the number
+    without a first token by ``cutoff``."""
+    order = sorted(rows, key=lambda r: (r["arrival_time"], r["name"]))
+    n = len(order)
+    quarters = []
+    for q in range(4):
+        group = order[q * n // 4:(q + 1) * n // 4]
+        ttft = []
+        for r in group:
+            first = next((t for t in r["event_times"] if t <= cutoff), None)
+            if first is not None:
+                ttft.append(first - r["arrival_time"])
+        quarters.append(dict(
+            requests=len(group), unobserved=len(group) - len(ttft),
+            median=statistics.median(ttft) if ttft else None))
+    return quarters
 
 
 def analyze_run(run, config):
@@ -664,6 +686,8 @@ def analyze_run(run, config):
                 [b["seconds"] for b in decode_only]),
             batch_seconds=_stats([b["seconds"] for b in batches])),
         scheduling_seconds=_stats(schedule),
+        nonempty_scheduling_seconds=_stats(
+            [s["schedule_seconds"] for s in nonempty]),
         scheduling_share_of_wall=(sum(v for v in schedule if v) / wall
                                   if wall else None),
         lp_breakdown_seconds=lp,
