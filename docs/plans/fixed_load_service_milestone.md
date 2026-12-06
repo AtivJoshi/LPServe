@@ -523,6 +523,78 @@ Decisions (user approved the defaults on 2026-12-05):
 
 Job: `scripts/fixed_load_rate_sweep.sbatch`, 60 runs.
 
+### Load sweep results (job 2751874, `7804583`)
+
+Slurm job 2751874 on `gpu053`: 60 of 60 runs exited 0 and passed every
+driver check, with no evictions and no unfinished requests. Matched delays
+were 1.97–2.09 ms at 4 requests/s and 3.39–4.10 ms at 8. Delayed Sarathi's
+scheduling time per nonempty decision then matched the final LP's within
+0.02 ms in every pair. TTFT percentiles pool the three seeds.
+
+| Rate | Arm | TTFT miss | p50 | p90 | p99 | Late | Planning |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 4 | Sarathi | 3.5% | 0.161 s | 0.265 s | 0.453 s | 3.4% | 0.03 ms |
+| 4 | delayed Sarathi | 4.9% | 0.172 s | 0.282 s | 0.476 s | 3.6% | 2.05 ms |
+| 4 | final LP | 5.1% | 0.172 s | 0.285 s | 0.462 s | 0% | 2.04 ms |
+| 4 | tuned LP | 7.9% | 0.166 s | 0.312 s | 0.650 s | 0% | 2.05 ms |
+| 5 | Sarathi | 6.8% | 0.177 s | 0.303 s | 0.508 s | 4.4% | 0.04 ms |
+| 5 | delayed Sarathi | 9.5% | 0.190 s | 0.333 s | 0.575 s | 3.6% | 2.33 ms |
+| 5 | final LP | 9.8% | 0.189 s | 0.332 s | 0.585 s | 0% | 2.33 ms |
+| 5 | tuned LP | 12.8% | 0.179 s | 0.386 s | 0.818 s | 0% | 2.33 ms |
+| 6 | Sarathi | 13.7% | 0.198 s | 0.369 s | 0.622 s | 5.7% | 0.05 ms |
+| 6 | delayed Sarathi | 17.3% | 0.220 s | 0.412 s | 0.687 s | 6.2% | 2.70 ms |
+| 6 | final LP | 18.4% | 0.218 s | 0.415 s | 0.710 s | 0% | 2.70 ms |
+| 6 | tuned LP | 19.5% | 0.200 s | 0.478 s | 1.098 s | 0% | 2.70 ms |
+| 7 | Sarathi | 24.0% | 0.229 s | 0.465 s | 0.789 s | 7.0% | 0.06 ms |
+| 7 | delayed Sarathi | 31.5% | 0.264 s | 0.565 s | 0.942 s | 7.7% | 3.13 ms |
+| 7 | final LP | 32.0% | 0.261 s | 0.572 s | 0.944 s | 0% | 3.13 ms |
+| 7 | tuned LP | 31.2% | 0.234 s | 0.694 s | 2.066 s | 0% | 3.18 ms |
+| 8 | Sarathi | 38.7% | 0.283 s | 0.624 s | 0.973 s | 10.3% | 0.07 ms |
+| 8 | delayed Sarathi | 52.5% | 0.349 s | 0.796 s | 1.258 s | 8.9% | 3.77 ms |
+| 8 | final LP | 53.8% | 0.356 s | 0.872 s | 1.331 s | 0% | 3.76 ms |
+| 8 | tuned LP | 45.4% | 0.300 s | 1.073 s | 2.986 s | 0% | 3.81 ms |
+
+Planning is the mean over all decisions, as in earlier tables.
+
+Rates at which the pooled miss rate crosses each level (linear
+interpolation between measured rates; provisional, not a capacity claim):
+
+| Arm | 5% | 10% | 25% | 50% |
+| --- | --- | --- | --- | --- |
+| Sarathi | 4.46 | 5.47 | 7.07 | above 8 |
+| delayed Sarathi | 4.01 | 5.06 | 6.54 | 7.88 |
+| final LP | below 4 (5.1% at 4) | 5.03 | 6.49 | 7.83 |
+| tuned LP | below 4 (7.9% at 4) | 4.43 | 6.47 | above 8 |
+
+Findings:
+
+- With planning time matched, the final LP and Sarathi give the same
+  service at every load. Pooled miss rates differ by at most 1.3 points and
+  p99 by at most 0.07 s. Per seed, misses differ by at most 3.1 points and
+  p99 by 0.05 s, except at 8 requests/s (1.43 vs. 1.28 s on seed 102,
+  1.23 vs. 1.34 s on seed 103).
+- The whole remaining gap to native Sarathi is planning time. It costs about
+  8% of sustainable load at a fixed miss level (10% misses at 5.03 vs.
+  5.47 requests/s; 25% at 6.49 vs. 7.07). Planning grows with load, from
+  2.0 ms at 4 requests/s to 3.8 ms at 8, because more requests are waiting.
+  The solve is 1.2–1.7 ms of it.
+- Oldest-first order helps at every load. Tuned LP's p99 is 1.4–2.2 times
+  the final LP's (0.65 vs. 0.46 s at 4, 2.07 vs. 0.94 s at 7). Tuned LP
+  misses more at 4–6 requests/s and fewer at 8 (45.4% vs. 53.8%), where it
+  trades a long tail for a lower median.
+- Every arm passes the calibration's stability rule at every rate. The
+  third arrival quarter is slower at 7–8 requests/s in all arms, native
+  Sarathi included, so it is a burst in the arrival pattern. The fourth
+  quarter is back at or below the first. At 8 requests/s, LP and delayed
+  Sarathi leave the 5–50% band (about 53–54% misses) without becoming
+  unstable.
+- LP had no late streams at any rate. Sarathi's 3–10% come from one or two
+  stalls per run that hit 6–31 streams at once (0.12–0.21 s), as before,
+  not from scheduling.
+- Results at 8 requests/s differ from job 2511057 (final LP 53.8% vs. 61.7%
+  misses, Sarathi 38.7% vs. 43.5%; this node planned faster, 3.76 vs.
+  4.06 ms). Compare arms only within a job.
+
 ## Stopping point
 
 Stop after reporting the fixed-load comparison, paired planning timings, and

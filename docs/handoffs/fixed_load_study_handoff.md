@@ -1,4 +1,4 @@
-# Fixed-load service study handoff (2026-11-29, updated 2026-12-01)
+# Fixed-load service study handoff (2026-11-29, updated 2026-12-05)
 
 This is the first fixed-load comparison of native Sarathi and the LP
 scheduler (PH1) in the same LPServe engine. The
@@ -7,6 +7,8 @@ plan, the frozen settings, and the observed results. This page lists the runs
 and the evidence. Evidence: [`validation_output/fixed_load_study/20261129/`](../../validation_output/fixed_load_study/20261129/)
 and, for the Sarathi-like LP steps of 2026-12-01,
 [`validation_output/fixed_load_study/20261201/`](../../validation_output/fixed_load_study/20261201/).
+The load sweep of 2026-12-05 is in
+[`validation_output/fixed_load_study/20261205/`](../../validation_output/fixed_load_study/20261205/).
 
 ## Code
 
@@ -32,11 +34,16 @@ and, for the Sarathi-like LP steps of 2026-12-01,
 - `lp_relaxation_scheduler.py` (at `f847315`): `validate_problem` reuses the
   result for the same immutable problem object (validation reuse). The
   driver's `--no-validation-reuse` turns it off for comparison.
+- `scripts/fixed_load_study.py` (at `7804583`): the analysis adds the
+  median TTFT for each arrival quarter and the mean scheduling time per
+  nonempty decision (used to match the delayed Sarathi arm).
 - `scripts/fixed_load_offline_compare.py` times exact ILP and PH1 on saved
   problems through a validated plan.
-- `tests/test_fixed_load_study.py`: 28 CPU tests.
+- `tests/test_fixed_load_study.py`: 31 CPU tests. At `7804583`, the
+  validation-reuse test turns the boost off: the boost reads wall-clock
+  time, and the test failed on 2026-12-05 at `3bf905c` for that reason.
   `tests/test_lp_relaxation_scheduler.py` adds a validation-reuse test.
-- Batch jobs: `scripts/fixed_load_{calibration,tuning,evaluation,diagnostics,eviction,sarathi_like,planning_time}.sbatch`.
+- Batch jobs: `scripts/fixed_load_{calibration,tuning,evaluation,diagnostics,eviction,sarathi_like,planning_time,rate_sweep}.sbatch`.
 
 ## Runs
 
@@ -54,6 +61,7 @@ one A16, with the existing `env/`, torch 2.3.0+cu121, and driver 595.91.07.
 | `20261201/sarathi_like/` | 2508029, `gpu052` | `59a1e33` | 53/54 exit 0. `lp_oldest_r05_b690_s102` failed at engine start (port in use, errno 98). |
 | `20261201/sarathi_like_rerun/` | 2511001, `gpu048` | `59a1e33` | 1/1 exit 0 (the failed run, same flags). |
 | `20261201/planning_time/` | 2511057, `gpu048` | `006cac8` | 36/36 exit 0. |
+| `20261205/rate_sweep/` | 2751874, `gpu053` | `7804583` | 60/60 exit 0. Rates 4–8 requests/s, full cache. |
 
 Each job folder keeps the batch script, commands, exit codes, runtime
 record, Slurm accounting, one `summary.json` per run (configuration,
@@ -72,6 +80,8 @@ At `8bbbecd`, in `.venv` (uv, Python 3.10.21, `requirements-cpu.txt`),
 At `006cac8`, the same command passes all 16 modules (318 tests), with 28
 tests in `test_fixed_load_study`. A CPU run of both final-LP arms
 (`--cpu --cpu-blocks 300 --num-requests 80`) passed at `006cac8`.
+At `7804583`, the suite passes all 16 modules (321 tests), and a CPU dry
+run of one rate-sweep point (four arms with the matched delay) passed.
 
 ## Not established
 
@@ -87,4 +97,7 @@ Steps 1–3 of 2026-12-01 bring LP within about 0.1 s (full cache) and
 under pressure, but native Sarathi stays far ahead. Open: whether planning
 can overlap GPU execution, the cause of Sarathi's single all-stream stall
 per run, and whether the study-only admission reserve should replace D-10
-in the design. `docs/project_status.md` was not updated.
+in the design. The load sweep shows the final LP and overhead-matched
+Sarathi giving the same service from 4 to 8 requests/s, with planning time
+costing about 8% of sustainable load against native Sarathi; no capacity
+criterion has been agreed. `docs/project_status.md` was not updated.
