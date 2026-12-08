@@ -688,12 +688,77 @@ settings; one run each; mean ms per decision, 947 and 935 decisions):
 | Total (mean / p99) | 4.70 / 10.99 | 2.59 / 5.97 |
 
 These are Mac timings from single runs (stage means move by about 0.1 ms
-between runs). GPU-node timings follow in the next section.
+between runs). GPU-node timings are in the next subsection.
 
 The golden `lp_uniform` row in `test_compare_scheduler_gpu` (requests A and
 B, an exact tie under uniform rewards) swapped order with presolve off alone
 and is back to the recorded row with the final code. The full CPU suite
 (`make test-cpu`) passes.
+
+### GPU planning time (job 2866975, `2adbe1d`)
+
+Unity job 2866975 (`scripts/fixed_load_fast_planning.sbatch`, run
+`20261208T072122Z`, `gpu048`, A16, SciPy 1.15.3, solver options presolve
+off and dual feasibility tolerance 1e-9 as printed in `runtime.txt`; 27/27
+runs exit 0, `failures=0`). Frozen settings as in job 2511057. Arms: the
+final LP configuration, Sarathi, and Sarathi with a busy wait re-matched to
+this job's LP planning time (mean over the three LP seeds: 2.6, 2.9, and
+3.4 ms at full, 690, and 517 blocks). Seeds 101–103. TTFT percentiles pool
+every request of the three seeds, as in the tables above. Planning is the
+mean scheduling time per batch; share is that time as a fraction of wall
+time (seed mean). Evidence: `validation_output/fixed_load_study/20261208/fast_planning`.
+
+| Cache | Arm | TTFT miss | p50 | p90 | p99 | Evictions | Late | Planning | Share |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| full | Sarathi | 38.4% | 0.28 s | 0.63 s | 0.99 s | 0 | 8.5% | 0.07 ms | 0.2% |
+| full | delayed Sarathi | 47.7% | 0.32 s | 0.73 s | 1.14 s | 0 | 8.6% | 2.68 ms | 6.6% |
+| full | final LP | 46.5% | 0.32 s | 0.74 s | 1.15 s | 0 | 0% | 2.59 ms | 6.4% |
+| 690 | Sarathi | 73.0% | 0.77 s | 2.44 s | 3.10 s | 13 | 13.8% | 0.13 ms | 0.4% |
+| 690 | delayed Sarathi | 83.1% | 1.49 s | 4.01 s | 5.13 s | 16 | 15.1% | 2.97 ms | 7.6% |
+| 690 | final LP | 77.0% | 0.92 s | 4.08 s | 5.77 s | 0 | 1.7% | 2.93 ms | 7.6% |
+| 517 | Sarathi | 88.7% | 2.68 s | 5.90 s | 7.09 s | 28 | 13.2% | 0.06 ms | 0.2% |
+| 517 | delayed Sarathi | 90.4% | 4.27 s | 8.84 s | 10.36 s | 29 | 13.5% | 3.46 ms | 9.6% |
+| 517 | final LP | 86.2% | 2.95 s | 9.13 s | 11.26 s | 1 | 2.7% | 3.37 ms | 9.5% |
+
+LP planning stages, mean ms per batch, job 2511057 (`006cac8`) → this job:
+
+| Stage | full | 690 | 517 |
+| --- | --- | --- | --- |
+| State capture | 0.52 → 0.38 | 0.52 → 0.40 | 0.58 → 0.43 |
+| Reward calculation | 0.22 → 0.16 | 0.31 → 0.25 | 0.30 → 0.27 |
+| Problem build | 0.46 → 0.37 | 0.53 → 0.44 | 0.66 → 0.59 |
+| Solve | 1.84 → 0.95 | 2.18 → 1.04 | 2.74 → 1.18 |
+| Whole-action selection | 0.57 → 0.47 | 0.74 → 0.55 | 0.92 → 0.67 |
+| Precommit validation | 0.34 → 0.17 | 0.32 → 0.16 | 0.32 → 0.15 |
+| Plan application | 0.06 → 0.05 | 0.05 → 0.04 | 0.04 → 0.04 |
+| Total planning | 4.06 → 2.59 | 4.70 → 2.93 | 5.60 → 3.37 |
+| Planning p99 (seed mean) | 6.30 → 3.94 | 7.14 → 4.06 | 10.16 → 5.18 |
+| Share of wall time | 8.9% → 6.4% | 11.4% → 7.6% | 14.7% → 9.5% |
+
+Findings:
+
+- LP planning per batch fell by 36%, 38%, and 40%. The solve roughly
+  halved and is now about a third of planning. The other two thirds are
+  Python stages (capture, rewards, build, selection), 1.4–2.0 ms together.
+- Against job 2511057, LP's TTFT improved at every cache size: miss 61.7 →
+  46.5%, 82.9 → 77.0%, 88.2 → 86.2%; p99 1.51 → 1.15 s, 8.01 → 5.77 s,
+  14.80 → 11.26 s. Native Sarathi also moved between the jobs (miss 43.5 →
+  38.4%, 76.6 → 73.0%, 88.8 → 88.7%; p99 1.05 → 0.99 s, 3.90 → 3.10 s,
+  7.90 → 7.09 s) on the same node and settings. Part of LP's change is
+  therefore job-to-job variation; only within-job comparisons are reliable.
+- Within this job, the gap to native Sarathi narrowed compared with job
+  2511057: miss gap 18.2 → 8.1 points at full cache and 6.3 → 4.0 at 690
+  blocks; at 517 blocks LP misses less (−0.6 → −2.5 points). LP's p99 is
+  now 1.16, 1.86, and 1.59 times Sarathi's (was 1.44, 2.05, and 1.87).
+- Final LP against the re-matched delayed Sarathi repeats the earlier
+  pattern. Full cache: a tie (miss 46.5 vs. 47.7%, p99 1.15 vs. 1.14 s).
+  690 and 517 blocks: fewer misses (77.0 vs. 83.1%, 86.2 vs. 90.4%), lower
+  p50, slightly higher p90, and higher p99 (5.77 vs. 5.13 s, 11.26 vs.
+  10.36 s). Per seed, LP's p99 was higher in 8 of 9 pairs (by 0.01–0.02 s
+  at full cache). LP evicted 0–1 times against 16–29 and had 0–2.7% late
+  streams against 8.6–15.1%.
+- Native Sarathi still leads on the tail at the two tight caches. Its
+  planning time is 0.06–0.13 ms against LP's 2.6–3.4 ms.
 
 ## Stopping point
 
