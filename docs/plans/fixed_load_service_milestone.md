@@ -595,6 +595,106 @@ Findings:
   misses, Sarathi 38.7% vs. 43.5%; this node planned faster, 3.76 vs.
   4.06 ms). Compare arms only within a job.
 
+## Planning-time changes (approved 2026-12-08)
+
+Goal: make each LP decision cheaper without changing the formulation.
+Approved: group A (changes meant to leave decisions identical), group B
+(HiGHS presolve off), and three follow-ups: an explicit free-memory variable
+H with a tighter dual tolerance, rounding a chunk up when it is a solver
+rounding error below a whole number, and removing the soft-SLO pilot's tie
+gate. Not approved, and not done: matrix-based relaxed validation, trusted
+problem validation, struct-of-arrays records, and a waiting-queue window.
+
+Changes:
+
+- The solver adapter calls SciPy's bundled HiGHS (1.8.0) directly through
+  `scipy.optimize._highspy`, with a sparse matrix. The call returns what
+  `linprog(method="highs-ds")` returns for the same LP and options. A CPU
+  test compares the two on fixture problems.
+- Presolve is off, and `dual_feasibility_tolerance` is 1e-9 (HiGHS default
+  1e-7).
+- The solver's LP has one more variable, H (free memory after preemptions
+  and prefills), defined by one equality row. The memory, decode-prerequisite,
+  and watermark rows use H instead of repeating its terms, so the matrix has
+  O(n) nonzeros instead of about n²/2. H is dropped before relaxed
+  validation, which still recomputes H independently.
+- The chunk rule rounds x up when it is at most `integrality_tol` (1e-6)
+  below the next whole number; otherwise it floors x as before.
+- Precommit reuses the plan validation when it gets the same problem and
+  plan objects.
+- Whole-action selection keeps its totals in local integers and checks
+  legality inline (same rules).
+- Mapper and precommit checks build their messages only on failure (37
+  checks; message text unchanged, verified against HEAD). The mapper builds
+  each request snapshot record positionally.
+- The soft-SLO pilot no longer requires a timed/untimed action difference
+  (see the pilot handoff).
+
+Design records: §7.3 (H), §9.3 (adapter, presolve, tolerance), §9.6,
+§10.2 and §10.4 (chunk rounding), D-11, D-13, D-14.
+
+Not done: removing the second `RequestUtility` built in the study reward
+hook (saves about 0.6 µs per request but copies the reward formula). The
+mapper's own utility copy stays because a test checks it.
+
+Equivalence, CPU replay of HEAD against the final code (scratch scripts):
+
+- With presolve on and before H, 2,788 problems gave identical matrices,
+  bit-identical solver output, and identical results. Problems: 928
+  decisions recorded at 690 blocks, 603 at 4,096 blocks, 93 with the
+  completion bonus, 1,149 tight-memory variants (free blocks 0, 3, or 12;
+  379 with evictions), and 15 synthetic problems with 256–1,024 requests.
+- Final code: the LP objective matches HEAD on all 2,788 problems, and the
+  direct HiGHS call matches `linprog` on all of them. Plan actions are
+  unchanged on all 1,531 recorded decisions. 2 of 93 bonus problems change
+  (LP ties; the new plans score slightly higher). 47 of 1,149 tight-memory
+  variants change: the LP returns a different optimal vertex and whole-action
+  selection then gives a different plan (6 equal, 19 better, 22 worse; the
+  largest loss is 0.023, about 6 prompt tokens of reward).
+- Presolve off alone changed 5 of 603 decisions at 4,096 blocks: HiGHS
+  returned x = 97.99999999999999, the floor gave 97 tokens, and the spare
+  token became a 1-token admission. The rounding rule removes all five.
+- With the default dual tolerance, the explicit-H LP stopped up to about
+  2e-6 short of the optimum on 40 problems. That is the size of the
+  oldest-first reward differences, and on 4 recorded decisions it changed
+  the plan. At 1,000+ requests it also took about 1,000 simplex iterations
+  instead of 5–7. With 1e-9 both effects are gone.
+
+Solver-side time per decision (Mac; best of repeats, median over problems;
+solve, relaxed validation, selection, and both plan validations):
+
+| Requests | HEAD | Final |
+| --- | --- | --- |
+| ~105 (busiest 300 at 690 blocks) | 5.07 ms | 2.02 ms |
+| ~511 (synthetic) | 53.1 ms | 7.96 ms |
+| ~1,021 | 161 ms | 14.9 ms |
+| ~2,047 | 723 ms | 32.5 ms |
+
+At 1,000+ requests the solve is now 7–16 ms; relaxed validation (4–9 ms)
+and problem validation are the next largest parts.
+
+Live CPU engine (690 blocks, rate 14, 40 ms added delay, seed 101, final LP
+settings; one run each; mean ms per decision, 947 and 935 decisions):
+
+| Stage | HEAD | Final |
+| --- | --- | --- |
+| State capture | 0.46 | 0.43 |
+| Reward calculation | 0.31 | 0.20 |
+| Problem build | 0.54 | 0.46 |
+| Solve | 2.40 | 0.76 |
+| Whole-action selection | 0.71 | 0.58 |
+| Precommit validation | 0.25 | 0.13 |
+| Plan application | 0.03 | 0.03 |
+| Total (mean / p99) | 4.70 / 10.99 | 2.59 / 5.97 |
+
+These are Mac timings from single runs (stage means move by about 0.1 ms
+between runs). GPU-node timings follow in the next section.
+
+The golden `lp_uniform` row in `test_compare_scheduler_gpu` (requests A and
+B, an exact tie under uniform rewards) swapped order with presolve off alone
+and is back to the recorded row with the final code. The full CPU suite
+(`make test-cpu`) passes.
+
 ## Stopping point
 
 Stop after reporting the fixed-load comparison, paired planning timings, and

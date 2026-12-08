@@ -23,12 +23,16 @@ from __future__ import annotations
 
 import dataclasses
 import math
+import types
 from dataclasses import dataclass
 from typing import Optional, Union
 
 import numpy as np
 import scipy
-from scipy.optimize import linprog
+from scipy import sparse
+from scipy.optimize._highspy import _core as _highs
+from scipy.optimize._linprog_highs import _highs_to_scipy_status_message
+from scipy.optimize._linprog_util import _check_result
 
 STAGE_INPUT = "input_validation"
 STAGE_SOLVER = "solver"
@@ -52,8 +56,19 @@ _STATUS_CATEGORIES = {
     4: "numerical_difficulty",
 }
 
+# The relaxation is solved by the HiGHS library bundled with SciPy, called
+# directly through SciPy's binding (see ``_solve_with_highs``). The method
+# and options mean the same as ``scipy.optimize.linprog(method="highs-ds",
+# options=...)``: HiGHS dual simplex with the given presolve setting.
+# Presolve is off: on these LPs it costs more than the simplex solve
+# itself. The dual feasibility tolerance is 1e-9 (HiGHS default 1e-7): the
+# oldest-first reward differences are about 4e-6 per token, and with the
+# default the explicit-H LP can stop up to about 2e-6 short of optimal and
+# take hundreds of extra iterations. Both approved 2026-12-08; see the
+# design's solver-adapter section.
+SOLVER_NAME = "scipy.optimize._highspy (HiGHS, direct)"
 SOLVER_METHOD = "highs-ds"
-SOLVER_OPTIONS = (("presolve", True),)
+SOLVER_OPTIONS = (("presolve", False), ("dual_feasibility_tolerance", 1e-9))
 
 Rank = Union[int, float]
 
@@ -67,8 +82,9 @@ Rank = Union[int, float]
 class NumericalPolicy:
     """Provisional numerical policy; every value is externally visible.
 
-    ``integrality_tol`` is retained as a configured value only; it has no
-    classification or decision role in extraction.
+    ``integrality_tol`` has one decision role: extraction rounds a relaxed
+    chunk up instead of down when it is at most this far below the next
+    whole number. It has no classification role.
     """
 
     policy_id: str = "lp_relaxation_mvp_v1"
@@ -606,124 +622,183 @@ def _watermark_rows_needed(problem):
     return [i for i, r in enumerate(problem.requests) if not r.resident]
 
 
-def _build_lp(problem):
-    """Return (c, A_ub, b_ub, bounds, row_labels) in SciPy minimization form.
+def _build_sparse_lp(problem, explicit_h=True):
+    """Return ``(c, A, b_ub, b_eq, lower, upper)`` in SciPy minimization form.
 
-    Every row is ``A_ub[k] @ v <= b_ub[k]``; ``row_labels[k]`` names it with
-    the same labels as ``_residuals``.
+    ``A`` is a CSC matrix with sorted row indices and no stored zeros. Its
+    first ``b_ub.size`` rows are ``A[k] @ v <= b_ub[k]``, in the order of
+    ``_lp_row_labels``; any further rows are ``A[k] @ v == b_eq[k]``.
+    ``lower`` and ``upper`` bound each variable (``inf`` for no bound).
+    Overflow (for example ``S_max * charge``) yields a nonfinite entry, which
+    ``solve_relaxation`` reports before solving.
+
+    With ``explicit_h`` (the solver's form) the free-block count
+    ``H = m_free + sum(recovery * z) - sum(charge * I)`` is one more column,
+    after the ``4n`` request columns and any completion columns, defined by
+    one equality row; the memory, decode-prerequisite, and watermark rows
+    use it. Otherwise ``H`` is substituted into those rows and there is no
+    equality row (the form of ``_build_lp``). Both forms have the same
+    feasible request vectors and the same objective.
     """
     reqs = problem.requests
     n = len(reqs)
     s_max = float(problem.s_max)
     h = float(problem.admission_watermark)
-    c = np.zeros(4 * n)
-    bounds = []
-    for i, r in enumerate(reqs):
-        c[i] = -float(r.prefill_token_utility)
-        c[n + i] = -float(r.decode_utility)
-        if r.preemption_eligible:
-            c[3 * n + i] = float(r.preemption_penalty)
-    bounds += [(0.0, None)] * n
-    bounds += [(0.0, 1.0 if r.decode_eligible else 0.0) for r in reqs]
-    bounds += [(0.0, 1.0 if r.prefill_eligible else 0.0) for r in reqs]
-    bounds += [(0.0, 1.0 if r.preemption_eligible else 0.0) for r in reqs]
-
-    # Coefficients of -H on (I, z); -H <= -m_free is the generic H row.
-    neg_h = np.zeros(4 * n)
-    for i, r in enumerate(reqs):
-        neg_h[2 * n + i] = float(r.prefill_fixed_charge)
-        if r.resident:
-            neg_h[3 * n + i] = -float(r.preemption_recovery)
     m_free = float(problem.m_free)
+    done = _completion_requests(problem)
+    k = len(done)
+    hc = 4 * n + k  # the H column when explicit
+    ncol = hc + 1 if explicit_h else hc
+    values = np.array([
+        (float(r.prefill_token_utility), float(r.decode_utility),
+         float(r.preemption_penalty) if r.preemption_eligible else 0.0,
+         float(r.prefill_fixed_charge),
+         -float(r.preemption_recovery) if r.resident else 0.0,
+         float(r.decode_demand), float(r.prefill_upper_bound),
+         float(r.decode_eligible), float(r.prefill_eligible),
+         float(r.preemption_eligible), float(r.resident))
+        for r in reqs
+    ], dtype=float).reshape(n, 11).T
+    (prefill_utility, decode_utility, penalty, charge, neg_recovery, demand,
+     chunk_upper, decode_ok, prefill_ok, preempt_ok, resident) = values
+    resident = resident > 0.0
+    col = np.arange(n)
+    xc, yc, ic, zc = col, col + n, col + 2 * n, col + 3 * n
+    ones = np.ones(n)
 
-    rows, rhs, labels = [], [], []
+    c = np.concatenate([
+        -prefill_utility, -decode_utility, np.zeros(n), penalty,
+        [-float(_completion_bonus(reqs[i])) for i in done],
+        [0.0] if explicit_h else []])
+    lower = np.zeros(ncol)
+    upper = np.concatenate([np.full(n, np.inf), decode_ok, prefill_ok,
+                            preempt_ok, np.ones(k)])
+    if explicit_h:
+        lower[hc] = -np.inf
+        upper = np.append(upper, np.inf)
 
-    def add(label, row, bound):
-        rows.append(row)
+    rows, cols, vals, rhs = [], [], [], []
+
+    def add(row_cols, row_vals, bound):
+        rows.append(np.full(len(row_cols), len(rhs)))
+        cols.append(row_cols)
+        vals.append(row_vals)
         rhs.append(bound)
-        labels.append(label)
 
-    row = np.zeros(4 * n)
-    row[0:n] = 1.0
-    row[n:2 * n] = 1.0
-    add("token_volume", row, float(problem.b_max))
+    add(np.concatenate([xc, yc]), np.concatenate([ones, ones]),
+        float(problem.b_max))                                # token_volume
+    add(np.concatenate([yc, ic]), np.concatenate([ones, ones]), s_max)
+    # -H = sum(charge * I) - sum_R(recovery * z) - m_free; the I entries
+    # come first, so I_i is entry i of these arrays.
+    h_cols = np.concatenate([ic, zc[resident]])
+    h_vals = np.concatenate([charge, neg_recovery[resident]])
+    waiting = _watermark_rows_needed(problem)
+    w = len(waiting)
+    if explicit_h:
+        # sum(d y) - H <= 0                                 actual_memory
+        add(np.append(yc, hc), np.append(demand, -1.0), 0.0)
+        # sum(y) - S_max * H <= 0                     decode_prerequisite
+        add(np.append(yc, hc), np.append(ones, -s_max), 0.0)
+        # h * I_i - H <= 0, one row per waiting request  admission_watermark
+        if w:
+            first = len(rhs)
+            rows.append(np.repeat(np.arange(first, first + w), 2))
+            cols.append(np.column_stack(
+                (ic[waiting], np.full(w, hc))).ravel())
+            vals.append(np.tile([h, -1.0], w))
+            rhs.extend([0.0] * w)
+    else:
+        # H - sum(d y) >= 0  <=>  -H + sum(d y) <= 0          actual_memory
+        add(np.concatenate([h_cols, yc]), np.concatenate([h_vals, demand]),
+            m_free)
+        # sum(y) <= S_max * H  <=>  sum(y) - S_max * H <= 0
+        with np.errstate(over="ignore"):                 # decode_prerequisite
+            add(np.concatenate([h_cols, yc]),
+                np.concatenate([s_max * h_vals, ones]), s_max * m_free)
+        # h * I_i <= H, one row per waiting request     admission_watermark
+        if w:
+            block = np.tile(h_vals, (w, 1))
+            block[np.arange(w), waiting] += h
+            first = len(rhs)
+            rows.append(np.repeat(np.arange(first, first + w), h_cols.size))
+            cols.append(np.tile(h_cols, w))
+            vals.append(block.ravel())
+            rhs.extend([m_free] * w)
 
-    row = np.zeros(4 * n)
-    row[n:2 * n] = 1.0
-    row[2 * n:3 * n] = 1.0
-    add("action_width", row, s_max)
-
-    # H - sum(d y) >= 0  <=>  -H + sum(d y) <= 0
-    row = neg_h.copy()
-    for i, r in enumerate(reqs):
-        row[n + i] = float(r.decode_demand)
-    add("actual_memory", row, m_free)
-
-    # sum(y) <= S_max * H  <=>  sum(y) - S_max * H <= 0. Overflow yields a
-    # nonfinite entry, which solve_relaxation reports before solving.
-    with np.errstate(over="ignore"):
-        row = s_max * neg_h
-    row[n:2 * n] += 1.0
-    add("decode_prerequisite", row, s_max * m_free)
-
-    # h * I_i <= H
-    for i in _watermark_rows_needed(problem):
-        row = neg_h.copy()
-        row[2 * n + i] += h
-        add(f"admission_watermark[{reqs[i].request_id}]", row, m_free)
-
-    # |R| - sum_R z + sum_Q I <= N_max
-    row = np.zeros(4 * n)
-    for i, r in enumerate(reqs):
-        if r.resident:
-            row[3 * n + i] = -1.0
-        else:
-            row[2 * n + i] = 1.0
-    add("resident_capacity", row,
+    # |R| - sum_R z + sum_Q I <= N_max                     resident_capacity
+    add(np.concatenate([zc[resident], ic[~resident]]),
+        np.concatenate([-ones[resident], ones[~resident]]),
         float(problem.resident_limit) - float(problem.resident_count))
+    # sum(I + y) >= 1                                       useful_execution
+    add(np.concatenate([yc, ic]), np.concatenate([-ones, -ones]), -1.0)
 
-    # sum(I + y) >= 1
-    row = np.zeros(4 * n)
-    row[n:3 * n] = -1.0
-    add("useful_execution", row, -1.0)
-
-    for i, r in enumerate(reqs):
-        rid = r.request_id
-        row = np.zeros(4 * n)  # I - x <= 0
-        row[2 * n + i] = 1.0
-        row[i] = -1.0
-        add(f"prefill_linkage_lower[{rid}]", row, 0.0)
-        row = np.zeros(4 * n)  # x - U * I <= 0
-        row[i] = 1.0
-        row[2 * n + i] = -float(r.prefill_upper_bound)
-        add(f"prefill_linkage_upper[{rid}]", row, 0.0)
-        row = np.zeros(4 * n)  # I + y + z <= 1
-        row[n + i] = 1.0
-        row[2 * n + i] = 1.0
-        row[3 * n + i] = 1.0
-        add(f"mutual_exclusion[{rid}]", row, 1.0)
+    # Per request, rows first + 3i .. first + 3i + 2:
+    #   I - x <= 0 (prefill_linkage_lower), x - U * I <= 0
+    #   (prefill_linkage_upper), and I + y + z <= 1 (mutual_exclusion).
+    first = len(rhs)
+    lower_row = first + 3 * col
+    rows.append(np.concatenate([
+        lower_row, lower_row, lower_row + 1, lower_row + 1,
+        lower_row + 2, lower_row + 2, lower_row + 2]))
+    cols.append(np.concatenate([ic, xc, xc, ic, yc, ic, zc]))
+    vals.append(np.concatenate([ones, -ones, ones, -chunk_upper,
+                                ones, ones, ones]))
+    rhs.extend([0.0, 0.0, 1.0] * n)
 
     # Experimental completion bonus: one indicator f_j per bonus request,
     # appended after the 4n columns, with x >= R f and x <= R - 1 + f.
-    done = _completion_requests(problem)
-    if done:
-        k = len(done)
-        c = np.concatenate(
-            [c, [-float(_completion_bonus(reqs[i])) for i in done]])
-        bounds += [(0.0, 1.0)] * k
-        rows[:] = [np.concatenate([row, np.zeros(k)]) for row in rows]
-        for j, i in enumerate(done):
-            rid = reqs[i].request_id
-            remainder = float(reqs[i].prompt_tokens_remaining)
-            row = np.zeros(4 * n + k)  # R f - x <= 0
-            row[4 * n + j] = remainder
-            row[i] = -1.0
-            add(f"completion_lower[{rid}]", row, 0.0)
-            row = np.zeros(4 * n + k)  # x - f <= R - 1
-            row[i] = 1.0
-            row[4 * n + j] = -1.0
-            add(f"completion_upper[{rid}]", row, remainder - 1.0)
-    return c, np.array(rows), np.array(rhs), bounds, labels
+    for j, i in enumerate(done):
+        remainder = float(reqs[i].prompt_tokens_remaining)
+        add(np.array([4 * n + j, i]), np.array([remainder, -1.0]), 0.0)
+        add(np.array([i, 4 * n + j]), np.array([1.0, -1.0]),
+            remainder - 1.0)
+
+    b_ub = np.array(rhs, dtype=float)
+    b_eq = np.empty(0)
+    if explicit_h:
+        # H + sum(charge * I) - sum_R(recovery * z) = m_free
+        add(np.append(h_cols, hc), np.append(h_vals, 1.0), m_free)
+        b_eq = np.array([m_free])
+    matrix = sparse.csc_matrix(
+        (np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))),
+        shape=(len(rhs), ncol))
+    matrix.sum_duplicates()
+    matrix.eliminate_zeros()
+    return c, matrix, b_ub, b_eq, lower, upper
+
+
+def _lp_row_labels(problem):
+    """Names of the rows of ``_build_sparse_lp``, in order, with the same
+    labels as ``_residuals``."""
+    reqs = problem.requests
+    labels = ["token_volume", "action_width", "actual_memory",
+              "decode_prerequisite"]
+    labels += [f"admission_watermark[{reqs[i].request_id}]"
+               for i in _watermark_rows_needed(problem)]
+    labels += ["resident_capacity", "useful_execution"]
+    for r in reqs:
+        rid = r.request_id
+        labels += [f"prefill_linkage_lower[{rid}]",
+                   f"prefill_linkage_upper[{rid}]", f"mutual_exclusion[{rid}]"]
+    for i in _completion_requests(problem):
+        rid = reqs[i].request_id
+        labels += [f"completion_lower[{rid}]", f"completion_upper[{rid}]"]
+    return labels
+
+
+def _build_lp(problem):
+    """Return (c, A_ub, b_ub, bounds, row_labels) in SciPy minimization form,
+    with a dense ``A_ub`` and ``linprog``-style bounds, for tests and tools.
+
+    Every row is ``A_ub[k] @ v <= b_ub[k]``; ``row_labels[k]`` names it with
+    the same labels as ``_residuals``. ``H`` is substituted into its rows;
+    the solver uses the explicit-``H`` sparse form of ``_build_sparse_lp``.
+    """
+    c, matrix, rhs, _, lower, upper = _build_sparse_lp(
+        problem, explicit_h=False)
+    bounds = [(float(lo), None if hi == np.inf else float(hi))
+              for lo, hi in zip(lower, upper)]
+    return c, matrix.toarray(), rhs, bounds, _lp_row_labels(problem)
 
 
 def _completion_requests(problem):
@@ -755,7 +830,7 @@ def _diagnostics(expected_length, status=None, success=None, message=None,
         except Exception:
             length = None
     return SolverDiagnostics(
-        solver="scipy.optimize.linprog",
+        solver=SOLVER_NAME,
         scipy_version=scipy.__version__,
         method=SOLVER_METHOD,
         options=SOLVER_OPTIONS,
@@ -835,13 +910,96 @@ def _normalize_scipy_result(raw, c, policy):
     return result(CATEGORY_OPTIMAL, "optimal candidate", reported, recomputed)
 
 
+def _solve_with_highs(c, matrix, b_ub, b_eq, lower, upper):
+    """Solve ``min c @ v`` subject to ``A_ub @ v <= b_ub``,
+    ``A_eq @ v == b_eq``, and ``lower <= v <= upper`` with HiGHS, where
+    ``matrix`` stacks ``A_ub`` over ``A_eq``, as ``scipy.optimize.linprog(c,
+    A_ub=..., b_ub=b_ub, A_eq=..., b_eq=b_eq, bounds=...,
+    method=SOLVER_METHOD, options=dict(SOLVER_OPTIONS))`` does in the
+    pinned SciPy 1.15.3: the
+    same HiGHS options, a fresh HiGHS instance per call, SciPy's status
+    codes and messages, and SciPy's final feasibility check of the returned
+    vector. It skips linprog's input conversion, its dense-to-sparse copy,
+    and the dual and basis outputs this module does not use.
+
+    Returns an object with linprog's ``status``, ``success``, ``x``,
+    ``fun``, ``message``, and ``nit`` fields.
+    """
+    rhs = np.concatenate([b_ub, b_eq])
+    num_col, num_row = c.size, rhs.size
+    lp = _highs.HighsLp()
+    lp.num_col_ = num_col
+    lp.num_row_ = num_row
+    lp.a_matrix_.num_col_ = num_col
+    lp.a_matrix_.num_row_ = num_row
+    lp.a_matrix_.format_ = _highs.MatrixFormat.kColwise
+    lp.col_cost_ = c
+    lp.col_lower_ = lower
+    lp.col_upper_ = upper
+    lp.row_lower_ = np.concatenate(
+        [np.full(b_ub.size, -_highs.kHighsInf), b_eq])
+    lp.row_upper_ = rhs
+    lp.a_matrix_.start_ = matrix.indptr
+    lp.a_matrix_.index_ = matrix.indices
+    lp.a_matrix_.value_ = matrix.data
+
+    settings = dict(SOLVER_OPTIONS)
+    options = _highs.HighsOptions()
+    options.presolve = "on" if settings["presolve"] else "off"
+    options.dual_feasibility_tolerance = float(
+        settings["dual_feasibility_tolerance"])
+    options.solver = "simplex"
+    options.simplex_strategy = 1  # dual simplex
+    options.highs_debug_level = 0
+    options.output_flag = False
+    options.log_to_console = False
+
+    highs = _highs._Highs()
+    error = _highs.HighsStatus.kError
+    x = fun = slack = None
+    nit = 0
+    if highs.passOptions(options) == error:
+        status = highs.getModelStatus()
+        message = highs.modelStatusToString(status)
+    elif highs.passModel(lp) == error:
+        status = _highs.HighsModelStatus.kModelError
+        message = highs.modelStatusToString(status)
+    elif highs.run() == error:
+        status = highs.getModelStatus()
+        message = highs.modelStatusToString(status)
+    else:
+        status = highs.getModelStatus()
+        info = highs.getInfo()
+        nit = info.simplex_iteration_count or info.ipm_iteration_count
+        if status == _highs.HighsModelStatus.kOptimal:
+            solution = highs.getSolution()
+            message = highs.modelStatusToString(status)
+            x = np.array(solution.col_value)
+            slack = rhs - np.array(solution.row_value)
+            fun = info.objective_function_value
+        else:
+            message = (
+                f"model_status is {highs.modelStatusToString(status)}; "
+                "primal_status is "
+                f"{highs.solutionStatusToString(info.primal_solution_status)}")
+    code, message = _highs_to_scipy_status_message(status, message)
+    con = None
+    if slack is not None:
+        slack, con = slack[:b_ub.size], slack[b_ub.size:]
+    code, message = _check_result(
+        x, fun, code, slack, con, np.column_stack((lower, upper)),
+        1e-9, message, None)
+    return types.SimpleNamespace(status=code, success=code == 0, x=x,
+                                 fun=fun, message=message, nit=nit)
+
+
 def solve_relaxation(problem):
     """Solve the LP once for a canonical problem; never raises for solver or
     numerical outcomes."""
-    c, rows, rhs, bounds, _ = _build_lp(problem)
+    c, matrix, b_ub, b_eq, lower, upper = _build_sparse_lp(problem)
     expected = int(c.size)
-    if not (np.all(np.isfinite(c)) and np.all(np.isfinite(rows))
-            and np.all(np.isfinite(rhs))):
+    if not (np.all(np.isfinite(c)) and np.all(np.isfinite(matrix.data))
+            and np.all(np.isfinite(b_ub)) and np.all(np.isfinite(b_eq))):
         return SolverResult(
             CATEGORY_NONFINITE,
             "LP construction produced a nonfinite coefficient; the solver "
@@ -849,10 +1007,7 @@ def solve_relaxation(problem):
             _diagnostics(expected), None, None, None,
         )
     try:
-        raw = linprog(
-            c, A_ub=rows, b_ub=rhs, bounds=bounds,
-            method=SOLVER_METHOD, options=dict(SOLVER_OPTIONS),
-        )
+        raw = _solve_with_highs(c, matrix, b_ub, b_eq, lower, upper)
     except KeyboardInterrupt as exc:
         return SolverResult(
             "interruption", f"solver interrupted: {exc!r}",
@@ -863,7 +1018,13 @@ def solve_relaxation(problem):
             "exception", f"solver raised {exc!r}",
             _diagnostics(expected), None, None, None,
         )
-    return _normalize_scipy_result(raw, c, problem.numerical_policy)
+    result = _normalize_scipy_result(raw, c, problem.numerical_policy)
+    if result.raw_vector is not None:
+        # Drop the explicit H column (last; zero cost): relaxed validation
+        # recomputes H from the request values independently.
+        result = dataclasses.replace(result,
+                                     raw_vector=result.raw_vector[:-1])
+    return result
 
 
 def _solver_outcome(category):
@@ -1080,28 +1241,12 @@ def validate_relaxed_solution(problem, raw_vector):
 # ---------------------------------------------------------------------------
 
 
-@dataclass
-class _Totals:
-    """Local exact integer totals of a partial plan."""
-
-    tokens: int
-    actions: int
-    residents: int
-    free_before_decodes: int
-    decode_demand: int
-    admissions: int
-    decodes: int
-
-    def legal(self, problem):
-        h = self.free_before_decodes
-        return (
-            self.tokens <= problem.b_max
-            and self.actions <= problem.s_max
-            and self.residents <= problem.resident_limit
-            and h >= self.decode_demand
-            and (self.admissions == 0 or h >= problem.admission_watermark)
-            and (self.decodes == 0 or h >= 1)
-        )
+def _whole_tokens(x, tol):
+    """The whole token count of a validated relaxed chunk ``x``: ``x``
+    rounded down, or up when ``x`` is at most ``tol`` below the next whole
+    number (a solver rounding error such as 97.99999999999999)."""
+    up = math.ceil(x)
+    return up if up - x <= tol else math.floor(x)
 
 
 def _execution_key(r):
@@ -1175,11 +1320,14 @@ def extract_integer_plan(problem, relaxed):
 
     x_hat, y_hat, z_hat = [0] * n, [0] * n, [0] * n
     accepted, accepted_order, victims = set(), [], set()
-    totals = _Totals(
-        tokens=0, actions=0, residents=problem.resident_count,
-        free_before_decodes=problem.m_free, decode_demand=0,
-        admissions=0, decodes=0,
-    )
+    b_max, s_max = problem.b_max, problem.s_max
+    resident_limit = problem.resident_limit
+    watermark = problem.admission_watermark
+    recovery = [r.preemption_recovery for r in reqs]
+    # Exact integer totals of the accepted local plan.
+    tokens = actions = decode_demand = admissions = decodes = 0
+    residents = problem.resident_count
+    free = problem.m_free  # free blocks before decodes
     trials = failed = declined = skipped = 0
 
     def diagnostics():
@@ -1201,29 +1349,31 @@ def extract_integer_plan(problem, relaxed):
     try:
         for i in candidates:
             r = reqs[i]
-            b_rem = problem.b_max - totals.tokens
-            s_rem = problem.s_max - totals.actions
-            if i in victims or b_rem < 1 or s_rem < 1:
+            b_rem = b_max - tokens
+            if i in victims or b_rem < 1 or s_max - actions < 1:
                 skipped += 1
                 continue
             trials += 1
-            trial = dataclasses.replace(
-                totals, tokens=totals.tokens + 1, actions=totals.actions + 1
-            )
+            # The trial plan: the accepted totals plus one whole action.
+            t_tokens, t_actions = tokens + 1, actions + 1
+            t_residents, t_free = residents, free
+            t_demand, t_admissions = decode_demand, admissions
+            t_decodes = decodes
             chunk = 0
             if r.decode_eligible:
-                trial.decode_demand += r.decode_demand
-                trial.decodes += 1
+                t_demand += r.decode_demand
+                t_decodes += 1
                 reward = float(r.decode_utility)
             else:
                 chunk = min(
-                    r.prefill_upper_bound, b_rem, max(1, math.floor(lp[i].x))
+                    r.prefill_upper_bound, b_rem,
+                    max(1, _whole_tokens(lp[i].x, policy.integrality_tol)),
                 )
-                trial.tokens = totals.tokens + chunk
-                trial.free_before_decodes -= r.prefill_fixed_charge
+                t_tokens = tokens + chunk
+                t_free -= r.prefill_fixed_charge
                 if not r.resident:
-                    trial.residents += 1
-                    trial.admissions += 1
+                    t_residents += 1
+                    t_admissions += 1
                 reward = _checked_product(
                     float(r.prefill_token_utility), chunk, "trial reward"
                 )
@@ -1231,16 +1381,28 @@ def extract_integer_plan(problem, relaxed):
                 if bonus > 0 and chunk == r.prompt_tokens_remaining:
                     reward = _checked_sum(
                         [reward, float(bonus)], "trial reward")
+            # Legality (design section 10.2). Victims change only the free
+            # blocks and the resident count, so the free-block conditions
+            # reduce to one threshold: H >= decode demand, H >= h with an
+            # admission, and H >= 1 with a decode.
+            within_limits = t_tokens <= b_max and t_actions <= s_max
+            need = t_demand
+            if t_admissions and watermark > need:
+                need = watermark
+            if t_decodes and need < 1:
+                need = 1
             new_victims = []
             for k in victim_list:
-                if trial.legal(problem):
+                if (within_limits and t_free >= need
+                        and t_residents <= resident_limit):
                     break
                 if k == i or k in accepted or k in victims:
                     continue
                 new_victims.append(k)
-                trial.free_before_decodes += reqs[k].preemption_recovery
-                trial.residents -= 1
-            if not trial.legal(problem):
+                t_free += recovery[k]
+                t_residents -= 1
+            if not (within_limits and t_free >= need
+                    and t_residents <= resident_limit):
                 failed += 1
                 continue
             penalty = _checked_sum(
@@ -1263,7 +1425,10 @@ def extract_integer_plan(problem, relaxed):
                 elif not reward >= 0.0:
                     declined += 1
                     continue
-            totals = trial
+            tokens, actions, residents, free = (
+                t_tokens, t_actions, t_residents, t_free)
+            decode_demand, admissions, decodes = (
+                t_demand, t_admissions, t_decodes)
             accepted.add(i)
             accepted_order.append(i)
             if r.decode_eligible:
@@ -1292,10 +1457,10 @@ def extract_integer_plan(problem, relaxed):
     ):
         extra = min(
             reqs[i].prefill_upper_bound - x_hat[i],
-            problem.b_max - totals.tokens,
+            b_max - tokens,
         )
         x_hat[i] += extra
-        totals.tokens += extra
+        tokens += extra
 
     try:
         objective = _objective_max(problem, x_hat, y_hat, z_hat)
@@ -1317,11 +1482,11 @@ def extract_integer_plan(problem, relaxed):
         decisions=decisions,
         victim_order=victim_order,
         execution_order=execution_order,
-        token_use=totals.tokens,
-        action_count=totals.actions,
-        resident_count_after=totals.residents,
-        free_blocks_before_decodes=totals.free_before_decodes,
-        decode_demand=totals.decode_demand,
+        token_use=tokens,
+        action_count=actions,
+        resident_count_after=residents,
+        free_blocks_before_decodes=free,
+        decode_demand=decode_demand,
         numerical_policy=policy,
         objective=objective,
         extraction=diagnostics(),
@@ -1333,6 +1498,14 @@ def extract_integer_plan(problem, relaxed):
 # ---------------------------------------------------------------------------
 
 
+# The last (problem, plan) pair that passed ``validate_integer_plan``. Both
+# are immutable, so the same pair validates the same way again. One live
+# decision validates its plan in ``solve_and_extract`` and again before
+# mutation; the identity check lets the second reuse the first. Any other
+# pair is validated in full.
+_last_validated_plan = None
+
+
 def validate_integer_plan(problem, plan):
     """Exactly validate a complete integer plan; return it or a ``Failure``.
 
@@ -1341,6 +1514,17 @@ def validate_integer_plan(problem, plan):
     rejection is an implementation or validation failure; it never proves
     that useful work is impossible.
     """
+    global _last_validated_plan
+    last = _last_validated_plan
+    if last is not None and problem is last[0] and plan is last[1]:
+        return plan
+    result = _validate_integer_plan(problem, plan)
+    if result is plan:
+        _last_validated_plan = (problem, plan)
+    return result
+
+
+def _validate_integer_plan(problem, plan):
     reqs = problem.requests
 
     def bad(category, reason, outcome=OUTCOME_INVALID):

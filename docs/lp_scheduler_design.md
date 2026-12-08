@@ -549,6 +549,18 @@ so storage can be quadratic in the worst case: up to $|\mathcal Q_t|$ added rows
 with $O(|U_t|)$ nonzeros each. No auxiliary variable or multiple-solve
 reformulation is approved to change this.
 
+*(amended 2026-12-08; user decision)* The solver's LP adds one free auxiliary
+variable $H$, the last column after the $4n$ request columns and any
+completion columns, defined by one equality row
+$H+\sum_i a_i^PI_i^P-\sum_{i\in\mathcal R_t}c_i^Zz_i=F$. The actual-memory
+($\sum_ic_i^Dy_i-H\le0$), decode-prerequisite
+($\sum_iy_i-S_{\max}H\le0$), and watermark ($hI_i^P-H\le0$) rows use it, so
+the matrix has $O(n)$ nonzeros. The feasible request vectors and the objective
+are unchanged; among tied optima the solver may return a different vertex. The
+adapter drops $H$ from the vector before relaxed validation, which recomputes
+$H$ from the request values (§11). Multiple-solve reformulations remain
+unapproved.
+
 ## 8. Planning-memory quantities
 
 ### 8.1 Free memory and admission watermark
@@ -780,11 +792,35 @@ validated optimal relaxed solution
 integer extraction
 ```
 
-The reference adapter MUST request `method="highs-ds"`, pass
-`options={"presolve": True}`, and omit project-level `time_limit` and
-`maxiter`. It MUST NOT configure crossover or undocumented
-thread/parallel/random-seed controls. Other tuning stays at documented defaults
-of the pinned SciPy version; its exact selection remains D-11 work.
+The reference adapter MUST request HiGHS dual simplex (`highs-ds`) with
+presolve off and omit project-level `time_limit` and `maxiter`. It MUST NOT
+configure crossover or undocumented thread/parallel/random-seed controls.
+Other tuning stays at documented defaults of the pinned SciPy version; its
+exact selection remains D-11 work.
+
+*(amended 2026-12-08; user decision, planning-time changes)* The adapter calls
+the HiGHS library bundled with the pinned SciPy (1.15.3) directly through
+SciPy's binding (`scipy.optimize._highspy`), with the constraint matrix built
+in sparse column form, instead of calling `scipy.optimize.linprog` with a
+dense matrix. It MUST return what `linprog(method="highs-ds", options=...)`
+returns for the same LP and options: the same HiGHS options, a fresh HiGHS
+instance per solve, SciPy's status codes and messages, and SciPy's final
+feasibility check of the returned vector. The status table above therefore
+applies unchanged. A CPU test compares the two calls on fixture problems
+(status, success, message, iterations, objective, and the exact primal
+vector); because the binding is private to SciPy, a SciPy version change MUST
+rerun it. Presolve is off because on these LPs it costs more than the simplex
+solve. Turning it off can select a different optimal vertex when the LP has
+ties. *Formerly:* `linprog` with `options={"presolve": True}`.
+
+*(amended 2026-12-08; user decision)* The adapter solves the explicit-$H$ form
+of §7.3 and passes `dual_feasibility_tolerance=1e-9` (HiGHS default `1e-7`).
+The oldest-first reward differences are about $4\times10^{-6}$ per token; with
+the default tolerance the explicit-$H$ LP stopped up to about $2\times10^{-6}$
+short of the optimum on 40 of 2,788 replayed problems and took hundreds of
+extra iterations at 1,000+ requests. With `1e-9`, every replayed LP objective
+matched the earlier adapter. The adapter removes the $H$ entry from the
+returned vector, so later stages see the $4n$ (plus completion) layout.
 
 The only admission path is `status 0 → independent validation → deterministic
 extraction → integer-plan validation`. D-13 is PARTIAL: finite limits and method/basis/performance controls remain
@@ -833,8 +869,8 @@ retired).
 
 ### 9.6 Purity requirements
 
-With identical ordered LP data, `highs-ds`, explicit presolve, no
-project-imposed solver limits, identical numerical and extraction policies, and
+With identical ordered LP data, `highs-ds`, the configured presolve setting
+(off; §9.3), no project-imposed solver limits, identical numerical and extraction policies, and
 the same pinned software environment, Phase D expects stable solver status and
 objective behavior. Deterministic problem construction and post-solver
 processing MUST produce the same result when given the same relaxed solution.
@@ -887,10 +923,15 @@ an accepted victim, or when fewer than one token or one action slot remains.
 Otherwise propose one whole action: a decode (one token) or a prefill chunk
 
 $$
-\hat x_i=\min\{U_i,\ B_{\mathrm{rem}},\ \max(1,\lfloor\tilde x_i\rfloor)\},
+\hat x_i=\min\{U_i,\ B_{\mathrm{rem}},\ \max(1,\lfloor\tilde x_i\rceil)\},
 $$
 
-where $B_{\mathrm{rem}}$ is the token budget remaining in the local plan. If the
+where $B_{\mathrm{rem}}$ is the token budget remaining in the local plan and
+$\lfloor\tilde x_i\rceil=\lceil\tilde x_i\rceil$ if
+$\lceil\tilde x_i\rceil-\tilde x_i\le\varepsilon_{\mathrm{int}}$ and
+$\lfloor\tilde x_i\rfloor$ otherwise *(amended 2026-12-08, user decision;
+formerly $\lfloor\tilde x_i\rfloor$)*. A solver value such as
+$97.99999999999999$ therefore gives 98 tokens, not 97. If the
 trial plan is not legal, add legal victims tentatively in victim order,
 excluding the candidate, accepted executions, and accepted victims, until the
 trial is legal or the list is exhausted. A victim with $c_i^Z=0$ is not
@@ -934,7 +975,8 @@ trial is accepted, return the no-useful-work outcome (§10.5).
 ### 10.4 Numerical handling
 
 Resource counts and legality use exact integers. The chunk rule floors the
-validated $\tilde x_i$. For an optional addition with new victims, compute
+validated $\tilde x_i$, except that a value at most $\varepsilon_{\mathrm{int}}$
+below the next whole number is rounded up (§10.2; amended 2026-12-08). For an optional addition with new victims, compute
 reward $r$ and new penalties $p$ with stable summation and accept only if
 
 $$
@@ -1500,12 +1542,12 @@ generation quality and changes no mathematical, execution, or failure contract.
 | ID | Status and selected rule | Canonical requirements |
 |---|---|---|
 | D-08 | **RESOLVED for the single-stage MVP** — the LP scheduler inherits `BaseScheduler` directly. Inherited `waiting` exclusively owns unallocated unfinished requests; inherited `running` exclusively owns all allocated resident unfinished requests, including residents not selected for the next forward pass. Auxiliary structures are non-owning indexes only. Mapping occurs at the quiescent pre-mutation boundary with no batch in flight. This avoids SLAI-specific ownership and preserves base unfinished-request and completion behavior while making ownership and allocation cross-checkable. | §§4.1–4.4, 6.4, 12.2–12.5; focused test §15.3; D-24 and §19 govern the future extension |
-| D-11 | **RESOLVED** — `scipy.optimize.linprog`/HiGHS behind a project-owned adapter; SciPy must become an explicit reproducible dependency before Phase D execution, and its exact version is not selected here. | §9.3; tests §15.1; diagnostics §14.5 |
+| D-11 | **RESOLVED** — `scipy.optimize.linprog`/HiGHS behind a project-owned adapter; SciPy must become an explicit reproducible dependency before Phase D execution, and its exact version is not selected here. *Amended 2026-12-08 (user decision):* the adapter calls SciPy's bundled HiGHS directly with a sparse matrix and must return what `linprog` returns for the same LP and options (status mapping and final check included); SciPy is pinned at 1.15.3 in the requirements files. | §9.3; tests §15.1; diagnostics §14.5 |
 | D-09 | **RESOLVED 2026-10-12 (R07)** — $c_i^D$ is the exact logical/physical gap in $\{0,1\}$; another gap is an unsupported-state mapping error. The free-block-before-decode gate is the decode prerequisite row, and zero-demand decodes execute before one-block decodes. *Formerly OPEN* between the exact gap and the conservative one-block charge (`conservative_one_block_v1`, retired for the corrected path). | §§7.1, 8.3, 12.3, 13; §15.7 |
 | D-10 | **RESOLVED 2026-10-12 (R10, R12)** — the independent planning reserve $W_t$ is removed. Its intended protection is replaced by the admission-watermark rows $H\ge hI_i^P$ ($i\in\mathcal Q_t$), with $h$ read from the shared block manager and the rows omitted when $h=0$. No final-state reserve is imposed. *Formerly OPEN.* | §§5.3, 7.1, 8.1, 12.3; D-30 |
 | D-12 | **RESOLVED** — optimal-only: only normalized SciPy `status == 0` may enter validation; only its validated candidate may extract. *Amended 2026-10-12 (R21):* status 2 is reported as solver-reported LP infeasibility, a distinct non-success outcome that retains diagnostics and is not an exact certificate. | §9.3, §11.2, §14.1, §15.1 |
-| D-13 | **PARTIAL** — reference: `highs-ds`, explicit `presolve=True`, no project `time_limit`/`maxiter`, and no explicit crossover or undocumented thread/parallel/random-seed controls. Performance/control/basis remainder is **OPEN**. | §9.3; §10.8; §15.1–15.2 |
-| D-14 | **SUPERSEDED for extraction 2026-10-12** — $\varepsilon_{\mathrm{int}}=10^{-6}$ remains the configured value but has no classification, locking, or decision role in the corrected path; any remaining use is diagnostic only. No classification subsystem is added. *Formerly RESOLVED:* absolute $\varepsilon_{\mathrm{int}}$ for validated indicators only. | §§10.4, 10.8 |
+| D-13 | **PARTIAL** — reference: `highs-ds`, presolve off (*amended 2026-12-08, user decision; formerly explicit `presolve=True`*), `dual_feasibility_tolerance=1e-9` on the explicit-$H$ LP (*amended 2026-12-08, user decision*), no project `time_limit`/`maxiter`, and no explicit crossover or undocumented thread/parallel/random-seed controls. Performance/control/basis remainder is **OPEN**. | §9.3; §10.8; §15.1–15.2 |
+| D-14 | **SUPERSEDED for extraction 2026-10-12** — $\varepsilon_{\mathrm{int}}=10^{-6}$ remains the configured value but has no classification, locking, or decision role in the corrected path; any remaining use is diagnostic only. *Amended 2026-12-08 (user decision):* one decision role — the chunk rule rounds $\tilde x_i$ up when it is at most $\varepsilon_{\mathrm{int}}$ below the next whole number (§10.2); still no classification or locking role. No classification subsystem is added. *Formerly RESOLVED:* absolute $\varepsilon_{\mathrm{int}}$ for validated indicators only. | §§10.4, 10.8 |
 | D-15 | **RESOLVED** — absolute $\varepsilon_{\mathrm{feas}}=10^{-7}$, independent validation, narrow projection, and revalidation only. *Amended 2026-10-12:* validation covers every amended row; the prospective-locking compatibility check is removed; tolerance and projection rules are unchanged. | §11.2; §15.1 |
 | D-16 | **AMENDED 2026-10-12 (R06, R16)** — `order_key` remains the stable identity, canonical variable order, and final tie-break. Policy preference uses immutable per-decision service and victim ranks (smaller first): execution candidates by descending LP execution value, service rank, identity; victims by descending LP preemption value, victim rank, identity; emitted victims by victim rank, identity; execution groups by service rank, identity. Initial vLLM-oriented profile: service = current running order then arrived waiting order; victim = reverse running order. *Formerly:* ascending immutable lexicographic `order_key` with exact extraction ties. The current engine's unique non-negative integer `Sequence.seq_id` is its verified monotone admission identity; Phase E uses `order_key=(raw_seq_id,)` and the accepted decimal-string request ID. Unsupported live ID shapes fail mapping. Revisit this rule if ID generation changes or one scheduling universe spans independent generators. | §§9–10, 12.3; tests §§15.2–15.3 |
 | D-17 | **RESOLVED for the MVP** — every mapping, solver, relaxed-validation, extraction, integer-plan-validation, or fresh-prevalidation failure detected before mutation is fail-stop. The layer returns its immutable structured failure without a plan; the live LP scheduler raises a dedicated exception carrying its immutable diagnostics, produces no `SchedulerOutputs`, and ends the run. It performs no automatic retry or re-planning, empty/all-zero substitution, alternate-policy fallback, patching, or execution. D-18 governs a valid empty plan; D-20 governs failures after mutation begins. Implemented by `LPSchedulingError` (§13, live scheduler integration). | §§13, 14.1–14.3; focused tests §15.4 |

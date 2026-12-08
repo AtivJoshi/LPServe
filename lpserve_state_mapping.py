@@ -50,6 +50,7 @@ this module never fabricates, repairs, or silently narrows LP input.
 from __future__ import annotations
 
 import math
+import operator
 from dataclasses import dataclass
 from typing import Mapping, Optional
 
@@ -153,6 +154,13 @@ class RequestStateSnapshot(CapturedRequest):
     service_rank: Optional[int]
     victim_rank: Optional[int]
     utility: RequestUtility
+
+
+# The ``CapturedRequest`` field values, in declaration order. A
+# ``RequestStateSnapshot`` takes them positionally, followed by its own
+# three fields.
+_captured_request_fields = operator.attrgetter(
+    *CapturedRequest.__dataclass_fields__)
 
 
 @dataclass(frozen=True)
@@ -588,58 +596,59 @@ def soft_slo_forecast(captured, request, *, timing, batch_forecast, b_max,
     with captured output tokens must have a visible-output time.
     """
     for name, value in (("c_max", c_max), ("b_max", b_max)):
-        _require(
-            _is_int(value) and value > 0,
-            f"soft-SLO forecast {name} must be a positive integer, got "
-            f"{value!r}",
+        if not (_is_int(value) and value > 0):
+            raise _MappingError(
+                f"soft-SLO forecast {name} must be a positive integer, got "
+                f"{value!r}",
+            )
+    if not (_is_real(batch_forecast) and batch_forecast >= 0):
+        raise _MappingError(
+            f"soft-SLO batch forecast must be finite and non-negative, got "
+            f"{batch_forecast!r}",
         )
-    _require(
-        _is_real(batch_forecast) and batch_forecast >= 0,
-        f"soft-SLO batch forecast must be finite and non-negative, got "
-        f"{batch_forecast!r}",
-    )
     raw_id = request.raw_seq_id
-    _require(raw_id in timing, f"raw_seq_id {raw_id}: no timing input")
+    if not (raw_id in timing):
+        raise _MappingError(f"raw_seq_id {raw_id}: no timing input")
     t = timing[raw_id]
-    _require(
-        isinstance(t, RequestTiming) and t.raw_seq_id == raw_id,
-        f"raw_seq_id {raw_id}: timing input must be its RequestTiming",
-    )
-    _require(
-        t.priority == 1,
-        f"raw_seq_id {raw_id}: only priority 1 is supported, got "
-        f"{t.priority!r}",
-    )
+    if not (isinstance(t, RequestTiming) and t.raw_seq_id == raw_id):
+        raise _MappingError(
+            f"raw_seq_id {raw_id}: timing input must be its RequestTiming",
+        )
+    if not (t.priority == 1):
+        raise _MappingError(
+            f"raw_seq_id {raw_id}: only priority 1 is supported, got "
+            f"{t.priority!r}",
+        )
     for name, value in (("ttft_target", t.ttft_target),
                         ("tbt_target", t.tbt_target)):
-        _require(
-            _is_real(value) and value > 0,
-            f"raw_seq_id {raw_id}: {name} must be finite and positive, got "
-            f"{value!r}",
+        if not (_is_real(value) and value > 0):
+            raise _MappingError(
+                f"raw_seq_id {raw_id}: {name} must be finite and positive, "
+                f"got {value!r}",
+            )
+    if not (_is_real(t.arrival_time)
+            and float(t.arrival_time) == request.arrival_time):
+        raise _MappingError(
+            f"raw_seq_id {raw_id}: timing arrival {t.arrival_time!r} differs "
+            f"from the captured arrival {request.arrival_time!r}",
         )
-    _require(
-        _is_real(t.arrival_time)
-        and float(t.arrival_time) == request.arrival_time,
-        f"raw_seq_id {raw_id}: timing arrival {t.arrival_time!r} differs "
-        f"from the captured arrival {request.arrival_time!r}",
-    )
     snapshot_time = captured.snapshot_time
     if t.last_visible is None:
-        _require(
-            request.output_len == 0,
-            f"raw_seq_id {raw_id}: {request.output_len} captured output "
-            "tokens but no visible-output time",
-        )
+        if not (request.output_len == 0):
+            raise _MappingError(
+                f"raw_seq_id {raw_id}: {request.output_len} captured output "
+                "tokens but no visible-output time",
+            )
         kind, target = "ttft", float(t.ttft_target)
         due = float(t.arrival_time) + target
     else:
-        _require(
-            _is_real(t.last_visible)
-            and t.arrival_time <= t.last_visible <= snapshot_time,
-            f"raw_seq_id {raw_id}: last visible time {t.last_visible!r} is "
-            f"outside [arrival {t.arrival_time!r}, snapshot "
-            f"{snapshot_time!r}]",
-        )
+        if not (_is_real(t.last_visible)
+                and t.arrival_time <= t.last_visible <= snapshot_time):
+            raise _MappingError(
+                f"raw_seq_id {raw_id}: last visible time "
+                f"{t.last_visible!r} is outside [arrival "
+                f"{t.arrival_time!r}, snapshot {snapshot_time!r}]",
+            )
         kind, target = "tbt", float(t.tbt_target)
         due = float(t.last_visible) + target
     k = min(b_max, c_max)
@@ -691,11 +700,11 @@ def soft_slo_untimed_utility(captured, request, *, b_max, c_max):
     ineligible), with ``K = min(b_max, c_max)``. Reads no timing input. One
     scoped provisional candidate (D-01 to D-04 remain OPEN)."""
     for name, value in (("c_max", c_max), ("b_max", b_max)):
-        _require(
-            _is_int(value) and value > 0,
-            f"soft-SLO untimed utility {name} must be a positive integer, "
-            f"got {value!r}",
-        )
+        if not (_is_int(value) and value > 0):
+            raise _MappingError(
+                f"soft-SLO untimed utility {name} must be a positive integer, "
+                f"got {value!r}",
+            )
     k = min(b_max, c_max)
     return RequestUtility(
         decode_utility=1.0 if request.decode_eligible else 0.0,
@@ -969,28 +978,28 @@ def _capture_request(raw_id, label, position, seq, block_manager, block_size,
         ("prompt length", prompt_len), ("processed-prompt count", processed),
         ("output length", output_len), ("context length", context_len),
     ):
-        _require(
-            _is_int(value) and value >= 0,
-            f"raw_seq_id {raw_id}: malformed {name} {value!r}",
-        )
+        if not (_is_int(value) and value >= 0):
+            raise _MappingError(
+                f"raw_seq_id {raw_id}: malformed {name} {value!r}",
+            )
     remainder = prompt_len - processed
-    _require(
-        0 <= remainder <= prompt_len,
-        f"raw_seq_id {raw_id}: negative or excessive prompt progress "
-        f"yields remainder {remainder} (prompt_len={prompt_len}, "
-        f"processed={processed})",
-    )
+    if not (0 <= remainder <= prompt_len):
+        raise _MappingError(
+            f"raw_seq_id {raw_id}: negative or excessive prompt progress "
+            f"yields remainder {remainder} (prompt_len={prompt_len}, "
+            f"processed={processed})",
+        )
     finished_flag = seq.prompt_processing_finished
-    _require(
-        finished_flag == (remainder == 0),
-        f"raw_seq_id {raw_id}: prompt_processing_finished="
-        f"{finished_flag!r} disagrees with prompt remainder {remainder}",
-    )
-    _require(
-        seq.block_size == block_size,
-        f"raw_seq_id {raw_id}: sequence block_size {seq.block_size!r} "
-        f"disagrees with block-manager block_size {block_size!r}",
-    )
+    if not (finished_flag == (remainder == 0)):
+        raise _MappingError(
+            f"raw_seq_id {raw_id}: prompt_processing_finished="
+            f"{finished_flag!r} disagrees with prompt remainder {remainder}",
+        )
+    if not (seq.block_size == block_size):
+        raise _MappingError(
+            f"raw_seq_id {raw_id}: sequence block_size {seq.block_size!r} "
+            f"disagrees with block-manager block_size {block_size!r}",
+        )
     logical_block_count = len(seq.logical_token_blocks)
     is_allocated = block_manager.is_allocated(seq)
     decode_demand = 0
@@ -998,71 +1007,72 @@ def _capture_request(raw_id, label, position, seq, block_manager, block_size,
     prefill_fixed_charge = 0
 
     if label == OWNERSHIP_WAITING:
-        _require(
-            status == SequenceStatus.WAITING,
-            f"raw_seq_id {raw_id}: waiting-owned request has status "
-            f"{status!r}, expected WAITING",
-        )
-        _require(
-            not is_allocated,
-            f"raw_seq_id {raw_id}: waiting-owned request is allocated",
-        )
-        _require(
-            remainder > 0,
-            f"raw_seq_id {raw_id}: waiting-owned request has "
-            f"non-positive prompt remainder {remainder}",
-        )
+        if not (status == SequenceStatus.WAITING):
+            raise _MappingError(
+                f"raw_seq_id {raw_id}: waiting-owned request has status "
+                f"{status!r}, expected WAITING",
+            )
+        if is_allocated:
+            raise _MappingError(
+                f"raw_seq_id {raw_id}: waiting-owned request is allocated",
+            )
+        if not (remainder > 0):
+            raise _MappingError(
+                f"raw_seq_id {raw_id}: waiting-owned request has "
+                f"non-positive prompt remainder {remainder}",
+            )
         physical_block_count = 0
         prefill_fixed_charge = block_manager.get_num_initial_blocks(seq)
-        _require(
-            _is_int(prefill_fixed_charge) and prefill_fixed_charge >= 0,
-            f"raw_seq_id {raw_id}: malformed initial allocation "
-            f"{prefill_fixed_charge!r}",
-        )
+        if not (_is_int(prefill_fixed_charge) and prefill_fixed_charge >= 0):
+            raise _MappingError(
+                f"raw_seq_id {raw_id}: malformed initial allocation "
+                f"{prefill_fixed_charge!r}",
+            )
         # A registered or recomputation-expanded context that can never be
         # admitted is a pre-mutation failure, not a schedulable request.
-        _require(
-            context_len <= max_model_len,
-            f"raw_seq_id {raw_id}: registered context length {context_len} "
-            f"exceeds max_model_len {max_model_len}",
-        )
-        _require(
-            prefill_fixed_charge + watermark_blocks <= total_blocks,
-            f"raw_seq_id {raw_id}: full initial allocation "
-            f"{prefill_fixed_charge} blocks plus watermark {watermark_blocks} "
-            f"exceeds the total pool of {total_blocks} blocks",
-        )
+        if not (context_len <= max_model_len):
+            raise _MappingError(
+                f"raw_seq_id {raw_id}: registered context length "
+                f"{context_len} exceeds max_model_len {max_model_len}",
+            )
+        if not (prefill_fixed_charge + watermark_blocks <= total_blocks):
+            raise _MappingError(
+                f"raw_seq_id {raw_id}: full initial allocation "
+                f"{prefill_fixed_charge} blocks plus watermark "
+                f"{watermark_blocks} exceeds the total pool of {total_blocks} "
+                "blocks",
+            )
         prefill_eligible, decode_eligible, preemption_eligible = (
             True, False, False,
         )
     else:
-        _require(
-            status == SequenceStatus.PAUSED,
-            f"raw_seq_id {raw_id}: resident request has unsupported "
-            f"status {status!r}, expected PAUSED",
-        )
-        _require(
-            is_allocated,
-            f"raw_seq_id {raw_id}: resident request is not allocated",
-        )
+        if not (status == SequenceStatus.PAUSED):
+            raise _MappingError(
+                f"raw_seq_id {raw_id}: resident request has unsupported "
+                f"status {status!r}, expected PAUSED",
+            )
+        if not is_allocated:
+            raise _MappingError(
+                f"raw_seq_id {raw_id}: resident request is not allocated",
+            )
         physical_block_count = len(block_manager.get_block_table(seq))
         preemption_recovery = physical_block_count
         gap = logical_block_count - physical_block_count
         if remainder > 0:
-            _require(
-                gap == 0,
-                f"raw_seq_id {raw_id}: resident partial-prefill "
-                f"logical/physical block gap {gap} must be 0",
-            )
+            if not (gap == 0):
+                raise _MappingError(
+                    f"raw_seq_id {raw_id}: resident partial-prefill "
+                    f"logical/physical block gap {gap} must be 0",
+                )
             prefill_eligible, decode_eligible, preemption_eligible = (
                 True, False, True,
             )
         else:
-            _require(
-                gap in (0, 1),
-                f"raw_seq_id {raw_id}: resident decode logical/physical "
-                f"block gap {gap} is outside {{0, 1}}",
-            )
+            if not (gap in (0, 1)):
+                raise _MappingError(
+                    f"raw_seq_id {raw_id}: resident decode logical/physical "
+                    f"block gap {gap} is outside {{0, 1}}",
+                )
             decode_demand = gap
             prefill_eligible, decode_eligible, preemption_eligible = (
                 False, True, True,
@@ -1119,21 +1129,22 @@ def _coefficients(captured, policy):
         triples = [policy] * len(requests)
     elif isinstance(policy, Mapping):
         for raw_id in policy:
-            _require(
-                _is_int(raw_id),
-                f"coefficient key must be an integer raw_seq_id, got "
-                f"{raw_id!r}",
-            )
+            if not _is_int(raw_id):
+                raise _MappingError(
+                    f"coefficient key must be an integer raw_seq_id, got "
+                    f"{raw_id!r}",
+                )
         included = {r.raw_seq_id for r in requests}
         missing = included - policy.keys()
         extra = policy.keys() - included
-        _require(
-            not missing,
-            f"missing coefficients for raw_seq_id(s) {sorted(missing)}",
-        )
-        _require(
-            not extra, f"extra coefficients for raw_seq_id(s) {sorted(extra)}",
-        )
+        if missing:
+            raise _MappingError(
+                f"missing coefficients for raw_seq_id(s) {sorted(missing)}",
+            )
+        if extra:
+            raise _MappingError(
+                f"extra coefficients for raw_seq_id(s) {sorted(extra)}",
+            )
         triples = [policy[r.raw_seq_id] for r in requests]
     elif callable(policy):
         triples = [policy(captured, r) for r in requests]
@@ -1146,10 +1157,11 @@ def _coefficients(captured, policy):
     copies = []
     for request, utility in zip(requests, triples):
         raw_id = request.raw_seq_id
-        _require(
-            isinstance(utility, RequestUtility),
-            f"coefficient for raw_seq_id {raw_id} must be a RequestUtility",
-        )
+        if not isinstance(utility, RequestUtility):
+            raise _MappingError(
+                f"coefficient for raw_seq_id {raw_id} must be a "
+                "RequestUtility",
+            )
         bonus = isinstance(utility, CompletionBonusUtility)
         values = (
             utility.decode_utility, utility.prefill_token_utility,
@@ -1160,11 +1172,11 @@ def _coefficients(captured, policy):
              "completion_bonus"),
             values,
         ):
-            _require(
-                _is_real(value) and value >= 0,
-                f"coefficient {name} for raw_seq_id {raw_id} must be a "
-                f"finite non-negative number, got {value!r}",
-            )
+            if not (_is_real(value) and value >= 0):
+                raise _MappingError(
+                    f"coefficient {name} for raw_seq_id {raw_id} must be a "
+                    f"finite non-negative number, got {value!r}",
+                )
         copies.append((CompletionBonusUtility if bonus else RequestUtility)(
             *values))
     return tuple(copies)
@@ -1173,9 +1185,8 @@ def _coefficients(captured, policy):
 def _build(captured, ranks, coefficients, b_max, c_max, s_max,
            numerical_policy):
     for name, value in (("b_max", b_max), ("c_max", c_max), ("s_max", s_max)):
-        _require(
-            _is_int(value) and value > 0, f"{name} must be a positive integer",
-        )
+        if not (_is_int(value) and value > 0):
+            raise _MappingError(f"{name} must be a positive integer")
     _require(
         isinstance(numerical_policy, lrs.NumericalPolicy),
         "numerical_policy must be a NumericalPolicy",
@@ -1192,9 +1203,8 @@ def _build(captured, ranks, coefficients, b_max, c_max, s_max,
         requests, ranks, coefficients,
     ):
         state = RequestStateSnapshot(
-            **{name: getattr(captured_request, name)
-               for name in CapturedRequest.__dataclass_fields__},
-            service_rank=service, victim_rank=victim, utility=utility,
+            *_captured_request_fields(captured_request), service, victim,
+            utility,
         )
         states.append(state)
         bonus = getattr(utility, "completion_bonus", None)
@@ -1236,12 +1246,12 @@ def _build(captured, ranks, coefficients, b_max, c_max, s_max,
         numerical_policy=numerical_policy,
     )
     canonical = lrs.validate_problem(problem)
-    _require(
-        not isinstance(canonical, lrs.Failure),
-        "the mapped problem was rejected by validate_problem: "
-        f"{getattr(canonical, 'category', '')}: "
-        f"{getattr(canonical, 'reason', '')}",
-    )
+    if isinstance(canonical, lrs.Failure):
+        raise _MappingError(
+            "the mapped problem was rejected by validate_problem: "
+            f"{getattr(canonical, 'category', '')}: "
+            f"{getattr(canonical, 'reason', '')}",
+        )
     return StateSnapshot(
         **{name: getattr(captured, name)
            for name in CapturedState.__dataclass_fields__
