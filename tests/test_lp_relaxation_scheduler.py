@@ -410,9 +410,9 @@ class LPRelaxationSchedulerTest(unittest.TestCase):
         calls = []
         native = lrs._validate_problem_or_raise
 
-        def counting(p):
+        def counting(p, *args):
             calls.append(p)
-            return native(p)
+            return native(p, *args)
         with mock.patch.object(lrs, "_validate_problem_or_raise", counting):
             lrs._last_validated = None
             canonical = lrs.validate_problem(reversed_prob)
@@ -511,6 +511,65 @@ class LPRelaxationSchedulerTest(unittest.TestCase):
                 solved = lrs.solve_and_extract(bad)
                 self.assertIsInstance(solved, lrs.Failure)
                 self.assertIsNone(solved.solver)
+
+    def test_skipping_per_request_checks(self):
+        # The state mapper builds every request record from values it has
+        # already checked and validates with per_request_checks=False
+        # (D-39). That keeps the problem-level, rank, and completion-bonus
+        # checks and skips the other per-request checks.
+        base = problem(
+            [decoder("d", 1, 1, 2, alpha=1.0), waiting("w", 2, 3, 1, beta=1.0),
+             resident_prefill("p", 3, 2, 1)],
+            b=4, c=2, s=2, n=3, free=1, h=0,
+        )
+
+        def with_req(rid, **kw):
+            reqs = tuple(dataclasses.replace(r, **kw)
+                         if r.request_id == rid else r for r in base.requests)
+            return dataclasses.replace(base, requests=reqs)
+
+        def check(prob, skip):
+            lrs._last_validated = None
+            return lrs.validate_problem(prob, per_request_checks=not skip)
+
+        self.assertEqual(check(base, True), check(base, False))
+        still_rejected = [
+            dataclasses.replace(base, b_max=0),
+            dataclasses.replace(base, m_free=-1),
+            dataclasses.replace(base, resident_count=1),
+            with_req("w", order_key=(1,)),
+            with_req("w", request_id="d"),
+            dataclasses.replace(base, legal_preemption_ids=frozenset({"x"})),
+            with_req("w", service_rank=None),
+            with_req("d", service_rank=float("nan")),
+            with_req("d", victim_rank=None),
+            with_req("p", victim_rank=float("inf")),
+            with_req("d", service_rank="0"),
+        ]
+        for bad in still_rejected:
+            with self.subTest(bad=bad):
+                skipped, full = check(bad, True), check(bad, False)
+                self.assertIsInstance(skipped, lrs.Failure)
+                self.assertEqual((skipped.category, skipped.reason),
+                                 (full.category, full.reason))
+        # What the mapper's own construction guarantees instead.
+        now_accepted = [
+            with_req("w", prefill_upper_bound=3),
+            with_req("d", decode_demand=2),
+            with_req("w", preemption_recovery=1),
+            with_req("w", prefill_token_utility=-1.0),
+            with_req("p", prefill_fixed_charge=1),
+        ]
+        for bad in now_accepted:
+            with self.subTest(bad=bad):
+                self.assertIsInstance(check(bad, False), lrs.Failure)
+                self.assertIsInstance(check(bad, True), lrs.LPProblem)
+        # Later full-check calls on the same object reuse the result.
+        lrs._last_validated = None
+        accepted = lrs.validate_problem(now_accepted[0],
+                                        per_request_checks=False)
+        self.assertIs(lrs.validate_problem(now_accepted[0]), accepted)
+        lrs._last_validated = None
 
     # -- LP rows and relaxed validation -------------------------------------
 
@@ -625,6 +684,69 @@ class LPRelaxationSchedulerTest(unittest.TestCase):
                 self.assertEqual(result.category, "constraint_violation")
                 self.assertEqual(result.outcome, lrs.OUTCOME_NUMERICAL)
                 self.assertIn(f"raw {label} residual", result.reason)
+
+    def test_vectorized_relaxed_validation_matches_reference(self):
+        # validate_relaxed_solution accepts through a vectorized path and
+        # sends every other vector to the reference path. Both must give
+        # the identical result, bit for bit, and the vectorized path must
+        # accept exactly the vectors the reference path accepts.
+        rng = random.Random(11)
+        problems = [canon(self, self.row_fixture(h=h)) for h in (0, 1)]
+        problems += [
+            canon(self, self.row_fixture(free=0)),
+            canon(self, lrs._smoke_problem()),
+        ]
+        accepted = rejected = 0
+        for prob in problems:
+            n = len(prob.requests)
+            solved = lrs.solve_relaxation(prob)
+            self.assertEqual(solved.category, lrs.CATEGORY_OPTIMAL)
+            optimum = list(solved.raw_vector)
+            vectors = [optimum, [-0.0] * (4 * n)]
+            for scale in (EPS / 4, EPS * 4, 1e-3, 0.5):
+                for _ in range(40):
+                    vectors.append([v + rng.uniform(-scale, scale)
+                                    for v in optimum])
+            for _ in range(40):
+                vectors.append([rng.choice((0.0, 1.0, rng.random()))
+                                for _ in range(4 * n)])
+            vectors += [optimum[:-1], optimum[:-1] + [math.inf],
+                        optimum[:-1] + [math.nan], ["x"] * (4 * n)]
+            for v in vectors:
+                reference = lrs._validate_relaxed_reference(prob, v)
+                fast = lrs._accept_relaxed_vectorized(prob, v)
+                self.assertEqual(lrs.validate_relaxed_solution(prob, v),
+                                 reference)
+                if isinstance(reference, lrs.RelaxedSolution):
+                    accepted += 1
+                    self.assertEqual(fast, reference)
+                    self.assertEqual(
+                        [math.copysign(1, d.x) for d in fast.decisions],
+                        [math.copysign(1, d.x) for d in reference.decisions])
+                else:
+                    rejected += 1
+                    self.assertIsNone(fast)
+        self.assertGreater(accepted, 100)
+        self.assertGreater(rejected, 100)
+
+    def test_vectorized_relaxed_validation_defers_completion_problems(self):
+        prob = canon(self, lrs.LPProblem(**{
+            **{f.name: getattr(self.row_fixture(), f.name)
+               for f in dataclasses.fields(lrs.LPProblem)},
+            "requests": tuple(
+                lrs.CompletionBonusRequestInput(
+                    **{f.name: getattr(r, f.name)
+                       for f in dataclasses.fields(lrs.RequestInput)},
+                    completion_bonus=0.5)
+                if r.request_id == "w0" else r
+                for r in self.row_fixture().requests),
+        }))
+        solved = lrs.solve_relaxation(prob)
+        self.assertIsNone(
+            lrs._accept_relaxed_vectorized(prob, solved.raw_vector))
+        self.assertIsInstance(
+            lrs.validate_relaxed_solution(prob, solved.raw_vector),
+            lrs.RelaxedSolution)
 
     def test_relaxed_bounds_projection_and_raw_versus_normalized(self):
         prob = canon(self, self.row_fixture())

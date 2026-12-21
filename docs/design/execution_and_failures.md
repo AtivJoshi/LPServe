@@ -126,7 +126,8 @@ solver. It supports only:
 - any combination of these in one prompt-first output.
 
 Before mutation it checks record identity against the current
-`_iteration_id`, reuses `validate_problem` and `validate_integer_plan`,
+`_iteration_id`, reuses `validate_problem` (the mapper's result, D-39) and
+`validate_integer_plan`,
 applies the progress gate, checks one pipeline stage and zero running batches,
 and checks each selected request's current ownership, status, arrival
 relative to `snapshot_time`, unfinished state, prompt progress, allocation,

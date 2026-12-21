@@ -867,6 +867,24 @@ diagnostics and expose only its separately normalized, validated vector to
 extraction (amended 2026-10-12: the former D-14 classification handoff is
 retired).
 
+*Amended 2026-12-21 (user decision, D-39):* a problem built by the state mapper
+is validated with the per-request field checks off. The mapper builds every
+request record from captured values and coefficients it has already checked
+(§12.3), so the problem-input validator keeps only the problem-level checks
+(capacities, counts, unique IDs and order keys, resident count, the legal
+preemption set), the rank checks, and the completion-bonus checks. Every other
+`LPProblem` is validated in full. Later stages reuse the mapper's result for the
+same immutable object.
+
+*Amended 2026-12-21 (user decision, D-15):* the relaxed-solution validator
+accepts through a vectorized path. It applies the same projection and
+recomputes the same residuals from the problem's own values, not from the LP
+matrix, for the raw and normalized vectors. Each sum uses `math.fsum` over the
+same terms, so the accepted result is bit-identical. Any vector the
+vectorized path does not accept, and every problem with completion indicators,
+goes through the one-variable-at-a-time reference path, which reports the exact
+failure.
+
 ### 9.6 Purity requirements
 
 With identical ordered LP data, `highs-ds`, the configured presolve setting
@@ -1066,6 +1084,11 @@ for decode-eligible residents; $h\ge0$ and $N_{\max}>0$ are integers;
 $\mathcal R_t$ and $\mathcal Q_t$ partition $U_t$ consistently with ownership
 and allocation, with $|\mathcal R_t|\le N_{\max}$; and every required rank is
 present and finite. At `69e2180` utilities are checked only for finiteness.
+*(amended 2026-12-21, D-39)* For a mapper-built problem the per-request
+invariants above (except ranks and completion bonuses) are established by
+the mapper's construction and its own capture and coefficient checks, not
+rechecked by the problem-input validator; the mapper tests check every mapped
+problem against the full validator.
 
 ### 11.2 Relaxed-solution invariants
 
@@ -1548,7 +1571,7 @@ generation quality and changes no mathematical, execution, or failure contract.
 | D-12 | **RESOLVED** — optimal-only: only normalized SciPy `status == 0` may enter validation; only its validated candidate may extract. *Amended 2026-10-12 (R21):* status 2 is reported as solver-reported LP infeasibility, a distinct non-success outcome that retains diagnostics and is not an exact certificate. | §9.3, §11.2, §14.1, §15.1 |
 | D-13 | **PARTIAL** — reference: `highs-ds`, presolve off (*amended 2026-12-08, user decision; formerly explicit `presolve=True`*), `dual_feasibility_tolerance=1e-9` on the explicit-$H$ LP (*amended 2026-12-08, user decision*), no project `time_limit`/`maxiter`, and no explicit crossover or undocumented thread/parallel/random-seed controls. Performance/control/basis remainder is **OPEN**. | §9.3; §10.8; §15.1–15.2 |
 | D-14 | **SUPERSEDED for extraction 2026-10-12** — $\varepsilon_{\mathrm{int}}=10^{-6}$ remains the configured value but has no classification, locking, or decision role in the corrected path; any remaining use is diagnostic only. *Amended 2026-12-08 (user decision):* one decision role — the chunk rule rounds $\tilde x_i$ up when it is at most $\varepsilon_{\mathrm{int}}$ below the next whole number (§10.2); still no classification or locking role. No classification subsystem is added. *Formerly RESOLVED:* absolute $\varepsilon_{\mathrm{int}}$ for validated indicators only. | §§10.4, 10.8 |
-| D-15 | **RESOLVED** — absolute $\varepsilon_{\mathrm{feas}}=10^{-7}$, independent validation, narrow projection, and revalidation only. *Amended 2026-10-12:* validation covers every amended row; the prospective-locking compatibility check is removed; tolerance and projection rules are unchanged. | §11.2; §15.1 |
+| D-15 | **RESOLVED** — absolute $\varepsilon_{\mathrm{feas}}=10^{-7}$, independent validation, narrow projection, and revalidation only. *Amended 2026-10-12:* validation covers every amended row; the prospective-locking compatibility check is removed; tolerance and projection rules are unchanged. *Amended 2026-12-21 (user decision):* accepted vectors are checked by a vectorized path with bit-identical results; rejections use the reference path (§9.5). | §11.2; §15.1 |
 | D-16 | **AMENDED 2026-10-12 (R06, R16)** — `order_key` remains the stable identity, canonical variable order, and final tie-break. Policy preference uses immutable per-decision service and victim ranks (smaller first): execution candidates by descending LP execution value, service rank, identity; victims by descending LP preemption value, victim rank, identity; emitted victims by victim rank, identity; execution groups by service rank, identity. Initial vLLM-oriented profile: service = current running order then arrived waiting order; victim = reverse running order. *Formerly:* ascending immutable lexicographic `order_key` with exact extraction ties. The current engine's unique non-negative integer `Sequence.seq_id` is its verified monotone admission identity; Phase E uses `order_key=(raw_seq_id,)` and the accepted decimal-string request ID. Unsupported live ID shapes fail mapping. Revisit this rule if ID generation changes or one scheduling universe spans independent generators. | §§9–10, 12.3; tests §§15.2–15.3 |
 | D-17 | **RESOLVED for the MVP** — every mapping, solver, relaxed-validation, extraction, integer-plan-validation, or fresh-prevalidation failure detected before mutation is fail-stop. The layer returns its immutable structured failure without a plan; the live LP scheduler raises a dedicated exception carrying its immutable diagnostics, produces no `SchedulerOutputs`, and ends the run. It performs no automatic retry or re-planning, empty/all-zero substitution, alternate-policy fallback, patching, or execution. D-18 governs a valid empty plan; D-20 governs failures after mutation begins. Implemented by `LPSchedulingError` (§13, live scheduler integration). | §§13, 14.1–14.3; focused tests §15.4 |
 | D-18 | **RESOLVED for the single-stage MVP** — ordinary future-only or completely empty scheduling is handled by the live `LPScheduler` before mapper invocation: when `running` is empty and `waiting` is empty or its head has `arrival_time > now`, the scheduler returns an ordinary empty `SchedulerOutputs` without mapping, LP construction, solving, extraction, precommit validation, or execution. This inherits the audited schedulers' waiting-order and future-request-validity assumptions and adds no separate validation subsystem. It also inherits `BaseScheduler.schedule()` bookkeeping: `_iteration_id` advances and supplies the output ID, while waiting/running ownership, sequence status and progress, block state, and `num_running_batches` remain unchanged. The mapper accepts only a nonempty arrived universe; an empty arrived universe reaching direct mapping is a `MappingFailure`. Future requests may still be filtered from a mixed nonempty snapshot. *Amended 2026-10-12 (R14):* idle is classified by the absence of any arrived unfinished request, not by the waiting head; useful execution is an LP row (D-26), and `no_progress` is a defensive guard. If the arrived universe is nonempty and a successfully validated plan contains no positive prefill or decode action, including an all-zero or preempt-only plan, precommit validation returns `no_progress` before execution mutation and the top-level scheduler applies D-17. No retry, forced action, alternate policy, or mathematical-layer change is added. | §§12.1, 13, 14.2, 15.4; D-20 covers failures after execution mutation |
@@ -1562,6 +1585,7 @@ generation quality and changes no mathematical, execution, or failure contract.
 | D-30 | **RESOLVED 2026-10-12 (P10 step 8)** — remove reserve and decode-policy configuration fields and their `lp_*` `EngineArgs` counterparts; reject obsolete supplied arguments, including an explicit zero reserve, with a migration error; no compatibility translation. | §13 |
 | D-31 | **RESOLVED 2026-10-12 (user decision, R21)** — SciPy/HiGHS status 2 is solver-reported LP infeasibility with raw status and diagnostics retained; it is not an exact certificate and is distinct from exhaustive no-useful-work; no certificate checker or extra solve. | §§9.3, 10.5, 14.1 |
 | D-25 | **RESOLVED** — MVP compatibility mode reuses existing LPServe/SLAI behavior, including native recomputation preemption, without repairing inherited framework defects. Material inherited limitations are documented; only issues that block the selected MVP path require action. | §§2.4, 4.4, 13, 16 |
+| D-39 | **RESOLVED 2026-12-21 (user decision)** — the state mapper validates its problem with the per-request field checks off; the problem-level, rank, and completion-bonus checks remain, and later stages reuse the result for the same object. Gives up an independent per-request recheck of the mapper's construction in live runs; the mapper tests check every mapped problem against the full validator, and every other problem is validated in full. | §§9.5, 11.1, 12.3 |
 
 | D-24 | **DESIGN RESOLVED 2026-10-18; implementation and validation pending** — fixed TP, overlapping PP, and combined TP+PP for LP and the adapted-vLLM reference; the inherited execution and preemption mechanisms remain the compatibility basis. No blanket ban on in-flight victims and no stronger LP-only preemption guarantees. Formerly OPEN; source-sensitive mechanics must be checked during implementation. | §19; especially §§19.1–19.4, 19.9 |
 | D-32 | **APPROVED for the future extension** — brief shared controller protection for coherent capture and validation/commit; planning on immutable inputs outside that protection. One scheduling decision in progress per engine. No GPU drain, solver-duration lock, or independent competing allocation decision. | §19.3 |

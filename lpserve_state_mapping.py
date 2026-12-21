@@ -1245,7 +1245,10 @@ def _build(captured, ranks, coefficients, b_max, c_max, s_max,
         problem_id=captured.snapshot_id,
         numerical_policy=numerical_policy,
     )
-    canonical = lrs.validate_problem(problem)
+    # Every request record above is built from captured values that were
+    # checked during capture and coefficient construction, so the
+    # per-request field checks are skipped (design D-39).
+    canonical = lrs.validate_problem(problem, per_request_checks=False)
     if isinstance(canonical, lrs.Failure):
         raise _MappingError(
             "the mapped problem was rejected by validate_problem: "

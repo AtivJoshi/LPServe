@@ -364,9 +364,9 @@ class SchedulingRecorder:
         if not config.get("validation_reuse", True):
             native_validate = lrs.validate_problem
 
-            def validate_without_reuse(problem):
+            def validate_without_reuse(problem, **options):
                 lrs._last_validated = None
-                return native_validate(problem)
+                return native_validate(problem, **options)
             self._set(lrs, "validate_problem", validate_without_reuse)
         for module, name in LP_STAGE_FUNCTIONS:
             self._time(modules[module], name)

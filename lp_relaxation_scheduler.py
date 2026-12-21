@@ -486,6 +486,11 @@ def _check_request(r, c_max, legal_ids):
             f"request {rid!r}: preemption_recovery must be 0 outside the "
             "legal-preemption set",
         )
+    _check_ranks(r)
+
+
+def _check_ranks(r):
+    rid = r.request_id
     for name, required in (
         ("service_rank", r.prefill_eligible or r.decode_eligible),
         ("victim_rank", r.preemption_eligible),
@@ -502,7 +507,7 @@ def _check_request(r, c_max, legal_ids):
         )
 
 
-def _validate_problem_or_raise(problem):
+def _validate_problem_or_raise(problem, per_request_checks=True):
     _require(
         isinstance(problem, LPProblem), "malformed_value",
         "problem must be an LPProblem",
@@ -548,7 +553,10 @@ def _validate_problem_or_raise(problem):
         "legal_preemption_ids contains an unknown request ID",
     )
     for r in problem.requests:
-        _check_request(r, problem.c_max, legal)
+        if per_request_checks:
+            _check_request(r, problem.c_max, legal)
+        else:
+            _check_ranks(r)
         bonus = _completion_bonus(r)
         _require(
             _is_real(bonus) and bonus >= 0, "malformed_value",
@@ -589,20 +597,26 @@ def _validate_problem_or_raise(problem):
 # every field it holds are immutable, so revalidating the same object gives
 # the same canonical problem. One live decision validates its problem in the
 # mapper, in ``solve_and_extract``, and before mutation; the identity check
-# lets the later two reuse the first result. Any other object is validated
-# in full.
+# lets the later two reuse the first result, including when the mapper
+# skipped the per-request checks. Any other object is validated in full.
 _last_validated = None
 
 
-def validate_problem(problem):
+def validate_problem(problem, *, per_request_checks=True):
     """Return the canonical problem (requests sorted ascending by order_key)
-    or a ``Failure``. Later stages require this canonical form."""
+    or a ``Failure``. Later stages require this canonical form.
+
+    ``per_request_checks=False`` is only for a caller that built every
+    request record from values it had already checked (the state mapper).
+    It skips the per-request field checks and keeps the problem-level
+    checks, the rank checks, and the completion-bonus checks. Later calls
+    with the same object reuse that result."""
     global _last_validated
     last = _last_validated
     if last is not None and (problem is last[0] or problem is last[1]):
         return last[1]
     try:
-        canonical = _validate_problem_or_raise(problem)
+        canonical = _validate_problem_or_raise(problem, per_request_checks)
     except _InputError as err:
         return _fail(problem, STAGE_INPUT, OUTCOME_INVALID, err.category,
                      err.reason)
@@ -1156,8 +1170,131 @@ def validate_relaxed_solution(problem, raw_vector):
     """Independently validate a raw primal vector for a canonical problem.
 
     Returns a ``RelaxedSolution`` (normalized vector plus preserved raw
-    vector) or a ``Failure``.
+    vector) or a ``Failure``. An accepted vector is checked by the
+    vectorized path; every other vector goes through the reference path,
+    which reports the exact failure. Both return the same result.
     """
+    accepted = _accept_relaxed_vectorized(problem, raw_vector)
+    if accepted is not None:
+        return accepted
+    return _validate_relaxed_reference(problem, raw_vector)
+
+
+def _accept_relaxed_vectorized(problem, raw_vector):
+    """The accepting path of ``_validate_relaxed_reference`` with NumPy.
+
+    Applies the same projection and recomputes the same residuals from the
+    problem's own values (not from the LP matrix), for the raw and the
+    normalized vector. Every sum uses ``math.fsum`` over the same terms, so
+    the residuals, worst violations, and objective are bit-identical to the
+    reference path. Returns that ``RelaxedSolution``, or ``None`` for any
+    vector the reference path would reject or might report differently:
+    malformed or nonfinite input, a bound or residual beyond tolerance,
+    nonfinite arithmetic, or a problem with completion indicators.
+    """
+    reqs = problem.requests
+    n = len(reqs)
+    if _completion_requests(problem):
+        return None
+    try:
+        raw = tuple(float(v) for v in raw_vector)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if len(raw) != 4 * n:
+        return None
+    v = np.array(raw)
+    if not np.isfinite(v).all():
+        return None
+    eps = problem.numerical_policy.feasibility_tol
+    resident = np.array([r.resident for r in reqs])
+    upper = np.array(
+        [math.inf] * n
+        + [1.0 if r.decode_eligible else 0.0 for r in reqs]
+        + [1.0 if r.prefill_eligible else 0.0 for r in reqs]
+        + [1.0 if r.preemption_eligible else 0.0 for r in reqs]
+    )
+    zero = upper == 0.0
+    low = ~zero & (v < 0.0)
+    high = ~zero & (v > upper)
+    if ((np.abs(v[zero]) > eps).any() or (v[low] < -eps).any()
+            or (v[high] > upper[high] + eps).any()):
+        return None
+    normalized = v.copy()
+    normalized[zero | low] = 0.0
+    normalized[high] = upper[high]
+    projection_count = int(
+        np.count_nonzero(v[zero]) + np.count_nonzero(low)
+        + np.count_nonzero(high))
+    columns = (
+        np.array([float(r.preemption_recovery) for r in reqs]),
+        np.array([float(r.prefill_fixed_charge) for r in reqs]),
+        np.array([float(r.decode_demand) for r in reqs]),
+        np.array([float(r.prefill_upper_bound) for r in reqs]),
+    )
+    try:
+        with np.errstate(over="ignore", invalid="ignore"):
+            worst_raw = _worst_residual(problem, v, resident, columns)
+            worst_normalized = _worst_residual(
+                problem, normalized, resident, columns)
+    except (OverflowError, ValueError):
+        return None
+    if not (worst_raw <= eps and worst_normalized <= eps):
+        return None
+    values = normalized.tolist()
+    x, y, ind, z = _split(values, n)
+    try:
+        objective = _objective_max(problem, x, y, z, ())
+    except _NumericalError:
+        return None
+    return RelaxedSolution(
+        decisions=tuple(
+            RelaxedDecision(r.request_id, x[i], y[i], ind[i], z[i])
+            for i, r in enumerate(reqs)
+        ),
+        raw_vector=raw,
+        projection_count=projection_count,
+        worst_raw_violation=max(0.0, worst_raw),
+        worst_normalized_violation=max(0.0, worst_normalized),
+        normalized_objective=objective,
+    )
+
+
+def _worst_residual(problem, v, resident, columns):
+    """Largest residual of ``_residuals`` (without completion rows) for the
+    vector ``v``, computed from the same terms with the same summation, or
+    NaN or infinity when the arithmetic is not finite."""
+    n = len(problem.requests)
+    recovery, charge, demand, bound = columns
+    x, y, ind, z = v[:n], v[n:2 * n], v[2 * n:3 * n], v[3 * n:4 * n]
+    fsum = math.fsum
+    h_value = fsum([float(problem.m_free)] + (recovery[resident]
+                   * z[resident]).tolist() + (-(charge * ind)).tolist())
+    decodes = fsum(y.tolist())
+    rows = [
+        fsum(x.tolist() + y.tolist() + [-float(problem.b_max)]),
+        fsum(ind.tolist() + y.tolist() + [-float(problem.s_max)]),
+        fsum((demand * y).tolist() + [-h_value]),
+        fsum([decodes, -(float(problem.s_max) * h_value)]),
+        fsum([float(problem.resident_count), -float(problem.resident_limit)]
+             + np.where(resident, -z, ind).tolist()),
+        fsum([1.0] + (-ind).tolist() + (-y).tolist()),
+    ]
+    rows += [fsum(t) for t in zip(ind.tolist(), y.tolist(), z.tolist(),
+                                  [-1.0] * n)]
+    per_request = [ind - x, x - bound * ind]
+    if problem.admission_watermark != 0:
+        waiting = ~resident
+        per_request.append(
+            float(problem.admission_watermark) * ind[waiting] - h_value)
+    values = np.concatenate([np.array(rows)] + per_request)
+    if not np.isfinite(values).all():
+        return math.nan
+    return float(values.max())
+
+
+def _validate_relaxed_reference(problem, raw_vector):
+    """Reference path of ``validate_relaxed_solution``: one variable and one
+    named residual at a time, reporting the first failure exactly."""
     reqs = problem.requests
     n = len(reqs)
     eps = problem.numerical_policy.feasibility_tol

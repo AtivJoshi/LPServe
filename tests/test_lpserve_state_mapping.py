@@ -197,7 +197,14 @@ def _map(holder, utilities, **overrides):
         numerical_policy=NUMERICAL_POLICY,
     )
     kwargs.update(overrides)
-    return lsm.map_scheduler_state(holder, **kwargs)
+    result = lsm.map_scheduler_state(holder, **kwargs)
+    if isinstance(result, lsm.StateSnapshot):
+        # The mapper skips the per-request problem checks (D-39); every
+        # problem it maps in these tests must still pass them.
+        full = lrs.validate_problem(dataclasses.replace(result.lp_problem))
+        if full != result.lp_problem:
+            raise AssertionError(f"mapped problem fails full validation: {full}")
+    return result
 
 
 class LPServeStateMappingTest(unittest.TestCase):
@@ -318,8 +325,8 @@ class LPServeStateMappingTest(unittest.TestCase):
         self.assertEqual(result.snapshot_id, str(ITERATION_ID))
         self.assertEqual(problem.problem_id, result.snapshot_id)
 
-        revalidated = lrs.validate_problem(problem)
-        self.assertIsInstance(revalidated, lrs.LPProblem)
+        revalidated = lrs.validate_problem(dataclasses.replace(problem))
+        self.assertEqual(revalidated, problem)
 
         # Utilities are read by raw_seq_id, copied, and the caller's mapping
         # is left unchanged.
