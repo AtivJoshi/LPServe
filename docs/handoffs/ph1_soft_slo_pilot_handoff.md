@@ -118,6 +118,20 @@ two tokens; decisions 5–7 rebuild 33 tokens with no output while
 latency comparison. Continuity: the no-preemption control (`gpu_pressure_control`,
 8 blocks, 5 outputs) emits the same five greedy tokens for `relaxed31`.
 
+## Gate change (2026-12-08)
+
+The ample-case gate "at least one timed/untimed action difference" is
+removed from `scripts/soft_slo_pilot.py` and its CPU test (user decision).
+On the CPU ample case all 6 earlier differences were exact ties under the
+untimed rewards: both plans scored 1.0625, and the untimed LP happened to
+break the tie the other way. An intermediate solver setting of 2026-12-08
+(presolve off, before the explicit-H LP) broke it the same way as the timed
+rewards and the count fell to 0; the final setting gives the same 6 tied
+differences again. The gate therefore never measured a reward effect.
+Action differences are still reported. The other checks stay: no evictions,
+contended decisions, and every trial finishing in the window. The GPU numbers above (18 differing states) were
+not rechecked for ties.
+
 ## Open items
 
 General coefficient and preemption policy (D-01–D-04, κ), recomputation

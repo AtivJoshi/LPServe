@@ -372,7 +372,8 @@ class LiveCpuTest(unittest.TestCase):
         self.assertTrue(all(t["failure"] is None for t in trials))
         gates = pilot.summarize_pair(analyses)
         self.assertEqual(gates["preemptions"], 0)
-        self.assertGreaterEqual(gates["action_differences"], 1)
+        # No action-difference gate: the earlier differences here were exact
+        # ties under the untimed rewards, not a reward effect.
         self.assertGreaterEqual(gates["contended_decisions"], 1)
         for trial in trials:
             events = trial["clock"].events
@@ -385,13 +386,13 @@ class LiveCpuTest(unittest.TestCase):
                 self.assertEqual(len(step["record"]["hooks"]), 1)
             record = pilot.trial_record(trial)
             self.assertEqual(len(record["steps"]), len(trial["steps"]))
-        # The first decision of both policies sees the same two arrivals and
-        # chooses differently (timed: the tight request gets the full chunk).
+        # At the first decision the timed policy gives the tight request the
+        # full chunk. (The untimed policy is indifferent between the two
+        # arrivals, so whether it differs depends on the LP's tie-break.)
         first = {k: a["decisions"][0] for k, a in analyses.items()}
         tight17 = trials[0]["cohort"][1]["seq_id"]
         self.assertEqual(first["t_timed"]["actions"][str(tight17)],
                          "prefill:16")
-        self.assertTrue(first["t_timed"]["action_difference"])
         for m in metrics.values():
             for cls in ("tight", "relaxed"):
                 self.assertEqual(m["by_class"][cls]["ttft"]["observed"], 2)
@@ -440,7 +441,9 @@ class LiveCpuTest(unittest.TestCase):
         work = analysis["work"][clock["name"]]
         self.assertEqual(work["preemptions"], 1)
         self.assertGreater(work["repeated_prefill_tokens"], 0)
-        self.assertGreater(work["extra_outputs"], 0)  # inherited overgeneration
+        # The stop rule counts outputs across recomputation (approved
+        # 2026-11-29); the pilot's 2026-11-03 evidence predates it.
+        self.assertEqual(work["extra_outputs"], 0)
 
     def test_pressure_control_fits_without_preemption(self):
         _, (trials, analyses, _) = self._session(

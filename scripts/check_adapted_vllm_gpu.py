@@ -161,9 +161,11 @@ CASES = dict(
     preemption=dict(
         prompt_lens=[16, 16, 16, 16], max_tokens=3, max_num_batched_tokens=64,
         max_num_seqs=4, max_model_len=64, num_gpu_blocks=4,
-        # Restarted 2 and 3: one event before preemption plus three after,
-        # against max_tokens 3 (inherited counter reset, not repaired).
-        token_events={0: 3, 1: 3, 2: 4, 3: 4},
+        # Restarted 2 and 3: one event before preemption plus two after,
+        # against max_tokens 3. The stop rule counts outputs across
+        # recomputation (approved 2026-11-29); before that change the
+        # counter reset and each produced 1 + 3 events.
+        token_events={0: 3, 1: 3, 2: 3, 3: 3},
         decisions=[
             _decision([(i, ADMISSION, 16, 1) for i in range(4)],
                       [(i, 16) for i in range(4)],
@@ -207,11 +209,6 @@ CASES = dict(
                       [_ap(2, 2), _ap(3, 2)],
                       ([], [2, 3], 0, {2: (17, 17, True, 1, 2, 2),
                                        3: (17, 17, True, 1, 2, 2)})),
-            _decision([(2, DECODE, 1, 0), (3, DECODE, 1, 0)],
-                      [(2, 0), (3, 0)], [_ap(2, 2), _ap(3, 2)],
-                      [_ap(2, 2), _ap(3, 2)],
-                      ([], [2, 3], 0, {2: (17, 17, True, 2, 2, 2),
-                                       3: (17, 17, True, 2, 2, 2)})),
             _decision([(2, DECODE, 1, 0), (3, DECODE, 1, 0)],
                       [(2, 0), (3, 0)], [_ap(2, 2), _ap(3, 2)],
                       [_ap(2, 2), _ap(3, 2), _fr(2, 2), _fr(3, 2)],
@@ -475,8 +472,12 @@ def check_decision(tag, case, expected, before, worker_before, record):
           f"{tag}: request outputs {record['request_outputs']}")
     for o in record["request_outputs"]:
         if o["finished"]:
+            # Recomputation merges earlier outputs into the prompt, so count
+            # returned outputs plus prompt growth (D-22 stop count).
+            merged = (len(o["prompt_token_ids"])
+                      - case["prompt_lens"][int(o["seq_id"])])
             check(o["finish_reason"] == "length"
-                  and len(o["token_ids"]) == case["max_tokens"]
+                  and len(o["token_ids"]) + merged == case["max_tokens"]
                   and str(o["seq_id"]) not in after["seqs"]
                   and str(o["seq_id"]) not in worker_after["seqs"]
                   and str(o["seq_id"]) not in after["block_tables"]

@@ -1,0 +1,133 @@
+{
+ "validation_passed": false,
+ "argv": [
+  "scripts/fixed_load_study.py",
+  "--policy",
+  "lp",
+  "--prompt-tokens-per-decode",
+  "256",
+  "--no-boost",
+  "--age-order-step",
+  "0.0009765625",
+  "--seed",
+  "102",
+  "--reserve-blocks-per-resident",
+  "0.5",
+  "--num-gpu-blocks",
+  "690",
+  "--chunk-size",
+  "256",
+  "--max-num-seqs",
+  "64",
+  "--rate",
+  "8",
+  "--ttft-target",
+  "0.336",
+  "--tbt-target",
+  "0.104",
+  "--allow-preemption",
+  "--model-path",
+  "/home/atjoshi_umass_edu/.cache/huggingface/hub/models--TinyLlama--TinyLlama-1.1B-Chat-v1.0/snapshots/fe8a4ea1ffedaf415f4da2f062534de366a451e6",
+  "--output-dir",
+  "/home/atjoshi_umass_edu/LPServe/benchmark_output/unity-jobs/20261201T084855Z/runs/lp_oldest_r05_b690_s102"
+ ],
+ "cpu": false,
+ "failure": {
+  "type": "RayTaskError(DistNetworkError)",
+  "message": "\u001b[36mray::RayWorker.execute_method()\u001b[39m (pid=1554856, ip=10.100.20.52, actor_id=0871aa7abd6aea66871c8b7a01000000, repr=<sarathi.engine.ray_utils.RayWorker object at 0x79c9ceec6c80>)\n  File \"/home/atjoshi_umass_edu/LPServe/sarathi/engine/ray_utils.py\", line 32, in execute_method\n    return executor(*args, **kwargs)\n  File \"/home/atjoshi_umass_edu/LPServe/env/lib/python3.10/site-packages/torch/utils/_contextlib.py\", line 115, in decorate_context\n    return func(*args, **kwargs)\n  File \"/home/atjoshi_umass_edu/LPServe/sarathi/utils/threading_utils.py\", line 17, in synced_method\n    return method(self, *args, **kwargs)\n  File \"/home/atjoshi_umass_edu/LPServe/sarathi/worker/base_worker.py\", line 108, in init_model\n    _init_distributed_environment(\n  File \"/home/atjoshi_umass_edu/LPServe/sarathi/worker/base_worker.py\", line 263, in _init_distributed_environment\n    torch.distributed.init_process_group(\n  File \"/home/atjoshi_umass_edu/LPServe/env/lib/python3.10/site-packages/torch/distributed/c10d_logger.py\", line 75, in wrapper\n    return func(*args, **kwargs)\n  File \"/home/atjoshi_umass_edu/LPServe/env/lib/python3.10/site-packages/torch/distributed/c10d_logger.py\", line 89, in wrapper\n    func_return = func(*args, **kwargs)\n  File \"/home/atjoshi_umass_edu/LPServe/env/lib/python3.10/site-packages/torch/distributed/distributed_c10d.py\", line 1305, in init_process_group\n    store, rank, world_size = next(rendezvous_iterator)\n  File \"/home/atjoshi_umass_edu/LPServe/env/lib/python3.10/site-packages/torch/distributed/rendezvous.py\", line 199, in _tcp_rendezvous_handler\n    store = _create_c10d_store(result.hostname, result.port, rank, world_size, timeout, use_libuv)\n  File \"/home/atjoshi_umass_edu/LPServe/env/lib/python3.10/site-packages/torch/distributed/rendezvous.py\", line 174, in _create_c10d_store\n    return TCPStore(\ntorch.distributed.DistNetworkError: The server socket has failed to listen on any local network address. The server socket has failed to bind to [::]:48774 (errno: 98 - Address already in use). The server socket has failed to bind to 0.0.0.0:48774 (errno: 98 - Address already in use).",
+  "traceback": "Traceback (most recent call last):\n  File \"/home/atjoshi_umass_edu/LPServe/scripts/fixed_load_study.py\", line 995, in main\n    engine = pilot.build_gpu_engine_class(selection)(*configs)\n  File \"/home/atjoshi_umass_edu/LPServe/sarathi/engine/base_llm_engine.py\", line 110, in __init__\n    self._init_workers_ray()\n  File \"/home/atjoshi_umass_edu/LPServe/sarathi/engine/base_llm_engine.py\", line 219, in _init_workers_ray\n    self._run_workers(\n  File \"/home/atjoshi_umass_edu/LPServe/scripts/soft_slo_pilot.py\", line 1216, in _run_workers\n    result = super()._run_workers(method, *args, **kwargs)\n  File \"/home/atjoshi_umass_edu/LPServe/sarathi/engine/base_llm_engine.py\", line 476, in _run_workers\n    all_outputs = ray.get(all_outputs)\n  File \"/home/atjoshi_umass_edu/LPServe/env/lib/python3.10/site-packages/ray/_private/auto_init_hook.py\", line 22, in auto_init_wrapper\n    return fn(*args, **kwargs)\n  File \"/home/atjoshi_umass_edu/LPServe/env/lib/python3.10/site-packages/ray/_private/client_mode_hook.py\", line 134, in wrapper\n    return func(*args, **kwargs)\n  File \"/home/atjoshi_umass_edu/LPServe/env/lib/python3.10/site-packages/ray/_private/worker.py\", line 2986, in get\n    values, debugger_breakpoint = worker.get_objects(\n  File \"/home/atjoshi_umass_edu/LPServe/env/lib/python3.10/site-packages/ray/_private/worker.py\", line 1050, in get_objects\n    raise value.as_instanceof_cause()\nray.exceptions.RayTaskError(DistNetworkError): \u001b[36mray::RayWorker.execute_method()\u001b[39m (pid=1554856, ip=10.100.20.52, actor_id=0871aa7abd6aea66871c8b7a01000000, repr=<sarathi.engine.ray_utils.RayWorker object at 0x79c9ceec6c80>)\n  File \"/home/atjoshi_umass_edu/LPServe/sarathi/engine/ray_utils.py\", line 32, in execute_method\n    return executor(*args, **kwargs)\n  File \"/home/atjoshi_umass_edu/LPServe/env/lib/python3.10/site-packages/torch/utils/_contextlib.py\", line 115, in decorate_context\n    return func(*args, **kwargs)\n  File \"/home/atjoshi_umass_edu/LPServe/sarathi/utils/threading_utils.py\", line 17, in synced_method\n    return method(self, *args, **kwargs)\n  File \"/home/atjoshi_umass_edu/LPServe/sarathi/worker/base_worker.py\", line 108, in init_model\n    _init_distributed_environment(\n  File \"/home/atjoshi_umass_edu/LPServe/sarathi/worker/base_worker.py\", line 263, in _init_distributed_environment\n    torch.distributed.init_process_group(\n  File \"/home/atjoshi_umass_edu/LPServe/env/lib/python3.10/site-packages/torch/distributed/c10d_logger.py\", line 75, in wrapper\n    return func(*args, **kwargs)\n  File \"/home/atjoshi_umass_edu/LPServe/env/lib/python3.10/site-packages/torch/distributed/c10d_logger.py\", line 89, in wrapper\n    func_return = func(*args, **kwargs)\n  File \"/home/atjoshi_umass_edu/LPServe/env/lib/python3.10/site-packages/torch/distributed/distributed_c10d.py\", line 1305, in init_process_group\n    store, rank, world_size = next(rendezvous_iterator)\n  File \"/home/atjoshi_umass_edu/LPServe/env/lib/python3.10/site-packages/torch/distributed/rendezvous.py\", line 199, in _tcp_rendezvous_handler\n    store = _create_c10d_store(result.hostname, result.port, rank, world_size, timeout, use_libuv)\n  File \"/home/atjoshi_umass_edu/LPServe/env/lib/python3.10/site-packages/torch/distributed/rendezvous.py\", line 174, in _create_c10d_store\n    return TCPStore(\ntorch.distributed.DistNetworkError: The server socket has failed to listen on any local network address. The server socket has failed to bind to [::]:48774 (errno: 98 - Address already in use). The server socket has failed to bind to 0.0.0.0:48774 (errno: 98 - Address already in use).\n"
+ },
+ "driver_sha256": "89e57327a58965e3a4cb8946454cbb3b5eda5a46d1b43f9ccbe8a9a5a49f4363",
+ "provenance": {
+  "git_head": "59a1e33d5988bf8ecc38ab29ccce5ed8915559f0",
+  "git_branch": "fixed-load-study",
+  "git_status_short": "",
+  "git_diff_head_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+  "file_sha256": {
+   "scripts/soft_slo_pilot.py": "4bfe921c1fdb8587288e0bf2d9d6bc24f30c42b4810dc18801506b1505dcd4a1",
+   "tests/test_soft_slo_pilot.py": "6f9dfa54c3de8ceace3b847247ad6b973756710649ed7e59a5758d2faf8d1354",
+   "lpserve_state_mapping.py": "c57b84714aa706bff941cd6d458cfd846a4926e05525bf90df031bec656d0baf",
+   "lp_relaxation_scheduler.py": "a9a49e47fdaa35e31b7c06b1adcbd8a65565624b80c71b4cec282a303281917e",
+   "lpserve_plan_execution.py": "21c20dc1ca28712461393cdf0eb7466566fbb34c76f03d209a38ceee6972fd74",
+   "sarathi/core/scheduler/lp_scheduler.py": "85720a9ba576354fe908c807698c67d7783aa18350ad21e084d60e3cc4350233",
+   "scripts/exact_integer_plan.py": "4ff58159fa2314b4465f0bb8ae73fb322534fe5be9cf643e69f92ba25b4abba7",
+   "scripts/check_adapted_vllm_gpu.py": "79b282529f759570c9248ebd2ccc25eb28c555a2781abc0cf4e932b5402c7f7c",
+   "scripts/check_lp_scheduler_gpu.py": "18b145d0689f1beaae933671955251dcae8fd9f3696ff371246a3845d6224dd8",
+   "scripts/check_lp_scheduler_preemption_gpu.py": "517fef8b8bbd035c5b77e11c906585fc8b047b390e798a3d84e581c3beec09e5",
+   "sarathi/engine/base_llm_engine.py": "5f2db9ce5c8ed736ab1a97f66455d6bd19aa519e3bf4ce7d07467242be9c8afd",
+   "sarathi/core/sequence_manager/base_sequence_manager.py": "1705241edd761aabde072332a806772eb90e1f245db608b183e5bcec29a6a103",
+   "sarathi/core/datatypes/sequence.py": "c2e7676309146bb90475e0d0ec1f826ba131d9f20ba343b3469598f17a61665a"
+  },
+  "loaded_modules": "uri/main:GCCcore/12.2.0:binutils/.2.39-GCCcore-12.2.0:bzip2/.1.0.8-GCCcore-12.2.0:zlib/.1.2.12-GCCcore-12.2.0:libreadline/.8.2-GCCcore-12.2.0:ncurses/.6.3-GCCcore-12.2.0:Tcl/.8.6.12-GCCcore-12.2.0:SQLite/.3.39.4-GCCcore-12.2.0:XZ/.5.2.7-GCCcore-12.2.0:GMP/.6.2.1-GCCcore-12.2.0:libffi/3.4.4-GCCcore-12.2.0:OpenSSL/1.1:Python/3.10.8-GCCcore-12.2.0:CUDA/12.1.1"
+ },
+ "config": {
+  "policy": "lp",
+  "chunk_size": 256,
+  "max_num_seqs": 64,
+  "schedule_delay_seconds": 0.0,
+  "reserve_blocks_per_resident": 0.5,
+  "b_max": 256,
+  "c_max": 256,
+  "s_max": 64,
+  "prompt_tokens_per_decode": 256.0,
+  "decode_weight": 1.0,
+  "boost": false,
+  "batch_forecast": 0.0,
+  "preemption_penalty": 1.0,
+  "discard_penalty_per_token": 0.0,
+  "age_order_step": 0.0009765625
+ },
+ "targets": {
+  "ttft": 0.336,
+  "tbt": 0.104
+ },
+ "workload": {
+  "seed": 102,
+  "num_requests": 256,
+  "rate": 8.0,
+  "interval": null,
+  "prompt_range": [
+   64,
+   768
+  ],
+  "output_range": [
+   16,
+   128
+  ],
+  "sha256": "37f518870c428a40c38f047f4ae1f728fbc37773cd2d18ce7e3eb865ad9eba3d"
+ },
+ "drain_seconds": 60.0,
+ "model_path": "/home/atjoshi_umass_edu/.cache/huggingface/hub/models--TinyLlama--TinyLlama-1.1B-Chat-v1.0/snapshots/fe8a4ea1ffedaf415f4da2f062534de366a451e6",
+ "environment": {
+  "hostname": "gpu052",
+  "slurm": {
+   "SLURM_JOB_ID": "2508029",
+   "SLURM_JOB_NODELIST": "gpu052",
+   "SLURM_JOB_PARTITION": "gpu-preempt",
+   "SLURM_STEP_ID": null
+  },
+  "cuda_visible_devices": "0",
+  "gpu": "0, NVIDIA A16, GPU-4a91efdb-0dd1-0e52-6705-11f119cb263d, 595.91.07, 15356 MiB",
+  "torch_cuda": "12.1",
+  "python_executable": "/home/atjoshi_umass_edu/LPServe/env/bin/python",
+  "python_version": "3.10.8",
+  "virtual_env": "/home/atjoshi_umass_edu/LPServe/env",
+  "pythonpath": "/home/atjoshi_umass_edu/LPServe",
+  "versions": {
+   "torch": "2.3.0+cu121",
+   "transformers": "4.57.6",
+   "ray": "2.58.0",
+   "numpy": "2.2.6",
+   "scipy": "1.15.3",
+   "flashinfer": "0.2.0.post1+cu121torch2.3",
+   "vllm-flash-attn": "2.5.9",
+   "sarathi": "0.1.7",
+   "nvidia-ml-py": "13.595.45",
+   "huggingface-hub": "0.36.2",
+   "tokenizers": "0.22.2"
+  },
+  "git_head": "59a1e33d5988bf8ecc38ab29ccce5ed8915559f0",
+  "git_status_short": "",
+  "cwd": "/home/atjoshi_umass_edu/LPServe"
+ }
+}

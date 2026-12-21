@@ -186,8 +186,10 @@ class Sequence:
                 self.set_status(SequenceStatus.FINISHED_STOPPED)
                 return
 
-        # Check if the sequence has reached max_tokens.
-        if self.get_output_len() == self.sampling_params.max_tokens:
+        # Check if the sequence has reached max_tokens. Use the cumulative
+        # count: recomputation moves earlier outputs into the prompt and
+        # empties output_token_ids (D-22 stop count; approved 2026-11-29).
+        if self.state.num_output_tokens == self.sampling_params.max_tokens:
             self.set_status(SequenceStatus.FINISHED_LENGTH_CAPPED)
             return
 

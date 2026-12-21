@@ -9,6 +9,7 @@
 \usepackage{algpseudocode}
 \usepackage{color}
 \usepackage[svgnames]{xcolor}
+\usepackage{longtable}
 \usepackage{hyperref}
 
 \hypersetup{
@@ -325,7 +326,7 @@ The ILP maximizes weighted utility for the current step under these assumptions.
 
 Exact integer optimization can be costly in a scheduler loop. The following subsections give two primal heuristics for constructing feasible schedules. All scheduling methods below use the same snapshot, eligibility sets, and request coefficients; inputs omitted from procedure signatures are implicit snapshot data.
 
-\textcolor{red}{Revision note: Section~\ref{subsec:lp_relaxation} has been revised for this formulation; the subsections after it have not. See the revision boundary at the end of Section~\ref{subsec:lp_relaxation}.}
+\textcolor{red}{Revision note: Sections~\ref{subsec:lp_relaxation}, \ref{subsec:lagrangian_dual}, \ref{subsec:slow_path}, and~\ref{subsec:fast_path} use the corrected formulation. See the revision boundary at the end of Section~\ref{subsec:lp_relaxation}.}
 
 \paragraph{Incremental Prefill Allocation.}
 For architectures that allocate KV-cache capacity incrementally during prefill, a token-proportional model replaces Constraint~\ref{eq:p_memory} with
@@ -500,194 +501,15 @@ Request 1 has higher utility per block, so the unique LP optimum selects \(x_1=I
 
 The construction also gives no bound on the number of victims and no protection against mass preemption. Each addition is judged against the partial plan already built, and victims are added in order until a trial is legal. It does not establish restart freedom, starvation freedom, eventual completion, recovery of any reference scheduling policy, or identical schedules across LP solutions. A straightforward implementation maintains its local totals incrementally: token use, execution count, resident count, \(\hat H\), decode demand, and whether any admission or decode is selected. Each trial check and each tentative victim then takes constant time. The vectors and sums in Algorithm~\ref{alg:lp_extraction} are mathematical notation, not a requirement to copy or rescan all requests. Let \(u=|U_t|\), let \(n\) be the number of execution candidates, and let \(r=|\mathcal{Z}_t|\). Initialization takes \(O(u)\) time and sorting takes \(O(n\log n+r\log r)\). The scan takes \(O(n(r+1))\), because each candidate examines at most \(r\) victims and a discarded trial undoes at most \(r\) of them. Chunk extension, final ordering, and final integer validation take \(O(u+n\log n+r\log r)\) when \(\hat H\) is evaluated once. Excluding the LP solve and relaxed-solution validation, construction and validation therefore take \(O(u+nr+n\log n+r\log r)\) time. No measured speed is claimed.
 
-\textcolor{red}{Revision boundary. Sections~\ref{subsec:myopic_ilp} and~\ref{subsec:lp_relaxation} were revised together for the corrected formulation. The ILP now requires useful execution in every validated state with arrived unfinished work, and a state without a legal useful plan is reported as infeasible. It counts all retained residents, including residents omitted from execution, against \(N_{\max}\). It charges the actual zero-or-one-block decode demand \(c_i^D\). It removes the independent planning reserve and separately enforces the shared admission watermark \(h\) and the free-block prerequisite for decoding through \(H\). Full-context prefill allocation, finite state-dependent coefficients, and the existing action variables are retained. The LP relaxation keeps all of these constraints. Integer extraction now constructs whole execution actions together with any required legal preemptions, considers zero-support candidates and integral-idle victims, never removes accepted execution, and requires strictly positive utility improvement for optional additions that introduce new victims. Separate service and victim ranks guide its comparisons, and execution proceeds in prefill, zero-demand-decode, then one-block-demand-decode order. The former three-request fractionality bound and the proof based on locking, dominant preemption, and memory repair no longer justify this formulation. They are replaced by the scoped legality and useful-progress arguments above. All subsequent sections remain unrevised and are outdated wherever they depend on the old feasible set, the reserve \(W_t\), the old extraction, or the three-resource decomposition. In particular, the second primal heuristic (Section~\ref{subsec:primal_greedy}), the Lagrangian dual and its slow and fast paths (Sections~\ref{subsec:lagrangian_dual}--\ref{subsec:fast_path}), the reduction to native vLLM (Section~\ref{subsubsec:reduction_to_vllm}), the MPC and hierarchical MPC formulations (Sections~\ref{subsec:mpc_formulation} and~\ref{subsec:hierarchical_mpc}), and later recovery, subsumption, and equivalence claims (Section~\ref{sec:unifying_literature} onward) require consistency review and revision. They must not be read as established algorithms, proofs, or equivalence results for the amended formulation. These mathematical amendments do not establish an implementation of the revised scheduler. Nor do they establish general vLLM recovery, fairness, restart freedom, completion, or performance guarantees.}
+\textcolor{red}{Revision boundary. Sections~\ref{subsec:myopic_ilp} and~\ref{subsec:lp_relaxation} were revised together for the corrected formulation. The ILP now requires useful execution in every validated state with arrived unfinished work, and a state without a legal useful plan is reported as infeasible. It counts all retained residents, including residents omitted from execution, against \(N_{\max}\). It charges the actual zero-or-one-block decode demand \(c_i^D\). It removes the independent planning reserve and separately enforces the shared admission watermark \(h\) and the free-block prerequisite for decoding through \(H\). Full-context prefill allocation, finite state-dependent coefficients, and the existing action variables are retained. The LP relaxation keeps all of these constraints. Integer extraction now constructs whole execution actions together with any required legal preemptions, considers zero-support candidates and integral-idle victims, never removes accepted execution, and requires strictly positive utility improvement for optional additions that introduce new victims. Separate service and victim ranks guide its comparisons, and execution proceeds in prefill, zero-demand-decode, then one-block-demand-decode order. The former three-request fractionality bound and the proof based on locking, dominant preemption, and memory repair no longer justify this formulation. They are replaced by the scoped legality and useful-progress arguments above. Section~\ref{subsec:lagrangian_dual} derives the dual of the corrected ILP. Sections~\ref{subsec:slow_path} and~\ref{subsec:fast_path} give the price updates and integer recovery. The remaining downstream sections are outdated wherever they depend on the old feasible set, the reserve \(W_t\), the old extraction, or the three-resource decomposition. In particular, the second primal heuristic (Section~\ref{subsec:primal_greedy}), the MPC and hierarchical MPC formulations (Sections~\ref{subsec:mpc_formulation} and~\ref{subsec:hierarchical_mpc}), and later recovery, subsumption, and equivalence claims (Section~\ref{sec:unifying_literature} onward) require consistency review and revision. They must not be read as established algorithms, proofs, or equivalence results for the amended formulation. These mathematical amendments do not establish an implementation of the revised scheduler. Nor do they establish general vLLM recovery, fairness, restart freedom, completion, or performance guarantees.}
 
 
 % \clearpage
-\subsection{Primal Heuristic 2: MDKP Approximation via Decoupled Sorting}
-\label{subsec:primal_greedy}
-
-While solving the Myopic ILP (Equation~\ref{eq:myopic_ilp}) via exact Mixed-Integer Linear Programming (MILP) guarantees mathematical optimality, it incurs unacceptable latency overheads for continuous batching fast-paths. 
-Furthermore, while decoupling the system via Lagrangian relaxation provides strong theoretical guarantees (as will be explored in the next section), relying solely on primal logic avoids the architectural complexity of asynchronous dual variables.
-To solve the ILP tractably within a microsecond budget without dependence on dual variables, we introduce a robust, two-phase pure primal greedy heuristic. 
-
-This heuristic translates the NP-hard Multi-Dimensional Knapsack Problem (MDKP) into a fast $\mathcal{O}(N \log N)$ sorting and extraction loop, utilizing strict decoupling and dynamic boundary checking to prevent priority inversion, liveness deadlocks, and mass preemption.
-
-\begin{algorithm}[t]
-\caption{Primal Phase 1: Valuation \& Decoupled Sorting (No Shadow Prices)}
-\label{alg:primal_phase1}
-\begin{algorithmic}[1]
-\Procedure{RankCandidatesPrimal}{$U_t, B_{\max}, S_{\max}, M_{\text{total}}, C_{\max}$}
-    \State $\texttt{AdmissionsList} \gets \emptyset$
-    \State $\texttt{PreemptsList} \gets \emptyset$
-    
-    \For{$i \in U_t$}
-        \State \Comment{1. Evaluate Capacity Producers (Preemption Candidates)}
-        \If{$i\in\mathcal{Z}_t$ \textbf{and} $c_i^Z>0$}
-            \State $r_i \gets \gamma_i / \max(1, c_i^Z)$ \Comment{Penalty per physical block freed}
-            \State $\texttt{PreemptsList}.\text{append}(\langle i, r_i \rangle)$
-        \EndIf
-        
-        \State \Comment{2. Evaluate Capacity Consumers (Admission Candidates)}
-        \If{$i\in\mathcal{D}_t$}
-            \State \Comment{Decode Candidate}
-            \State $F_i \gets (1 / B_{\max}) + (1 / S_{\max}) + (c_i^D / M_{\text{total}})$
-            \State $\rho_i \gets \alpha_i / \max(\epsilon, F_i)$ \Comment{Primal Value Density}
-            \State $\texttt{AdmissionsList}.\text{append}(\langle i, \text{Decode}, \rho_i, \text{chunk}=1 \rangle)$
-            
-        \ElsIf{$i\in\mathcal{P}_t$}
-            \State \Comment{Prefill Candidate}
-            \State $\hat{x}_i \gets q_i$ \Comment{Evaluate based on ideal chunk}
-            \State \(F_i \gets (\hat{x}_i / B_{\max}) + (1 / S_{\max}) + (a_i^P / M_{\text{total}})\)
-            \State $\rho_i \gets (\beta_i \cdot \hat{x}_i) / \max(\epsilon, F_i)$
-            \State $\texttt{AdmissionsList}.\text{append}(\langle i, \text{Prefill}, \rho_i, \text{chunk}=\hat{x}_i \rangle)$
-        \EndIf
-    \EndFor
-    
-    \State \Comment{3. Sort completely independently to prevent Priority Inversion}
-    \State $\texttt{AdmissionsList}.\text{sort(key}=\rho, \text{descending=True)}$ \Comment{Highest value density first}
-    \State $\texttt{PreemptsList}.\text{sort(key}=r, \text{descending=False)}$ \Comment{Cheapest penalty ratio first}
-    
-    \State \textbf{return} $\texttt{AdmissionsList}, \texttt{PreemptsList}$
-\EndProcedure
-\end{algorithmic}
-\end{algorithm}
-
-\paragraph{Phase 1: Valuation and Decoupled Sorting (Dimensionality Reduction)}
-The fundamental flaw in naive greedy extraction is mixing capacity consumers (Admissions) with capacity producers (Preemptions) into a single queue. This triggers structural \textit{Priority Inversion}, where high-value, memory-heavy requests are blindly rejected before the scheduler evaluates preemptions that could have freed the necessary space. 
-
-To resolve this, Algorithm~\ref{alg:primal_phase1} strictly decouples the sets. For the admissions list, we compress the orthogonal global capacity constraints into a scalar \textbf{Primal Capacity Footprint} ($F_i$). By normalizing the requested resources against the absolute physical hardware limits ($B_{\max}$, $S_{\max}$, and total memory $M_{\text{total}}$), we parameter-free dimensionality reduction:
-\begin{equation}
-    F_i = \left( \frac{\hat{x}_i}{B_{\max}} \right) + \left( \frac{1}{S_{\max}} \right) + \left( \frac{\Delta M_i}{M_{\text{total}}} \right)
-\end{equation}
-Admissions are sorted in descending order of their \textbf{Primal Value Density} ($\rho_i = \text{Utility}_i / \max(\epsilon, F_i)$), resolving absolute score bias. Conversely, running sequences acting as potential preemption victims are evaluated purely as capacity producers and sorted in ascending order of their \textbf{Penalty Ratio} ($r_i = \gamma_i / c_i^Z$), representing the cheapest penalty incurred per physical KV block recovered.
-
-\begin{algorithm}[t]
-\caption{Primal Subroutine: Lazy Eviction Decision Check}
-\label{alg:primal_lazy_evict}
-\begin{algorithmic}[1]
-\Procedure{TryLazyEvictPrimal}{$\text{Deficit}, \text{NetUtil}, \texttt{PreemptsList}, \texttt{SafeSet}, \texttt{EvictedSet}$}
-    \State $\texttt{victims} \gets \emptyset$
-    \State $\text{FreedMem} \gets 0$
-    \State $\text{TotalPenalty} \gets 0$
-    
-    \For{$\langle j, r_j \rangle \in \texttt{PreemptsList}$}
-        \If{$j \in \texttt{SafeSet}$ \textbf{or} $j \in \texttt{EvictedSet}$} 
-            \State \textbf{continue} 
-        \EndIf
-        
-        \State $\texttt{victims}.\text{append}(j)$
-        \State $\text{FreedMem} \gets \text{FreedMem} + c_j^Z$
-        \State $\text{TotalPenalty} \gets \text{TotalPenalty} + \gamma_j$
-        
-        \If{$\text{FreedMem} \ge \text{Deficit}$} 
-            \State \textbf{break} \Comment{Mathematically satisfied the exact deficit}
-        \EndIf
-    \EndFor
-    
-    \If{$\text{FreedMem} < \text{Deficit}$} 
-        \State \textbf{return} $\text{False}, \emptyset$ \Comment{Impossible to find enough memory}
-    \EndIf
-    
-    \State \Comment{Verify the mathematical objective strictly increases}
-    \If{$\text{NetUtil} > \text{TotalPenalty}$}
-        \State \textbf{return} $\text{True}, \texttt{victims}$ \Comment{Profitable trade. Preempt!}
-    \Else
-        \State \textbf{return} $\text{False}, \emptyset$ \Comment{Trade lowers overall objective score. Abandon.}
-    \EndIf
-\EndProcedure
-\end{algorithmic}
-\end{algorithm}
-
-\begin{algorithm}[htpb]
-\caption{Primal Phase 2: Lazy Packing \& Fluid Extraction}
-\label{alg:primal_phase2}
-\begin{algorithmic}[1]
-\Procedure{ExtractPrimalSchedule}{$\texttt{Admissions}, \texttt{Preempts}, B_{\max}, S_{\max}, M_{\mathrm{avail}}$}
-    \State $\texttt{Batch} \gets \emptyset$
-    \State $\texttt{SafeSet} \gets \emptyset$ 
-    \State $\texttt{EvictedSet} \gets \emptyset$
-    
-    \State $B_{\text{rem}} \gets B_{\max}$
-    \State $S_{\text{rem}} \gets S_{\max}$
-    \State $M_{\text{rem}} \gets M_{\mathrm{avail}}$
-    
-    \For{$\langle i, \text{State}, \rho_i, \hat{x}_i \rangle \in \texttt{Admissions}$}
-        \If{$S_{\text{rem}} < 1$} \textbf{break} \EndIf \Comment{Strict concurrency check}
-        \If{$i \in \texttt{EvictedSet}$} \textbf{continue} \EndIf
-        
-        \State \Comment{1. Cap requested tokens by purely available Bandwidth}
-        \State $x_i^* \gets \min(\hat{x}_i, B_{\text{rem}})$
-        \If{$x_i^* == 0$} \textbf{continue} \EndIf
-        
-        \State \Comment{2. Check Memory Bottleneck \& trigger Primal Lazy Preemption if required}
-        \State \(M_{\text{req}} \gets\) (\(c_i^D\) \textbf{if} \(\text{State} == \text{Decode}\) \textbf{else} \(a_i^P\))
-        \State $\text{Deficit} \gets M_{\text{req}} - M_{\text{rem}}$
-        
-        \If{$\text{Deficit} > 0$}
-            \State $\text{NetUtil}_i \gets$ ($\alpha_i$ \textbf{if} $\text{State} == \text{Decode}$ \textbf{else} $\beta_i \cdot x_i^*$)
-            
-            \State $\texttt{success}, \texttt{victims} \gets \text{TryLazyEvictPrimal}(\text{Deficit}, \text{NetUtil}_i, \texttt{Preempts}, \texttt{SafeSet}, \texttt{EvictedSet})$ 
-            \If{\texttt{success}}
-                \For{$v \in \texttt{victims}$}
-                    \State $\texttt{EvictedSet}.\text{add}(v)$
-                    \State $\texttt{Batch}.\text{append}(\langle v, \text{Preempt}, z_v=1 \rangle)$
-                    \State $M_{\text{rem}} \gets M_{\text{rem}} + c_v^Z$ \Comment{Reclaim memory dynamically}
-                \EndFor
-            \EndIf
-        \EndIf
-        
-        \State \Comment{3. Fluid Chunking: Take whatever memory we have}
-        \If{$\text{State} == \text{Decode}$}
-            \State $x_i \gets 1$ \textbf{if} $M_{\text{rem}} \ge c_i^D$ \textbf{else} $0$
-            \State $y_i \gets x_i$
-        \Else
-            \State \(x_i \gets x_i^*\) \textbf{if} \(M_{\text{rem}} \ge a_i^P\) \textbf{else} \(0\) \Comment{Fixed-charge prefill admission}
-            \State $y_i \gets 0$
-        \EndIf
-        
-        \State \Comment{4. Admission Commitment}
-        \If{$x_i > 0$ \textbf{or} $y_i > 0$}
-            \State $\texttt{Batch}.\text{append}(\langle i, \text{State}, x_i, y_i \rangle)$
-            \State $\texttt{SafeSet}.\text{add}(i)$
-            \State $B_{\text{rem}} \gets B_{\text{rem}} - (x_i \textbf{ if } \text{State} == \text{Prefill} \textbf{ else } y_i)$
-            \State $S_{\text{rem}} \gets S_{\text{rem}} - 1$
-            \State \(M_{\text{rem}} \gets M_{\text{rem}} - (a_i^P \textbf{ if } \text{State} == \text{Prefill} \textbf{ else } c_i^D)\)
-        \EndIf
-    \EndFor
-    
-    \State \textbf{return} $\texttt{Batch}$
-\EndProcedure
-\end{algorithmic}
-\end{algorithm}
-
-
-\paragraph{Phase 2: Lazy Packing and Fluid Extraction}
-With the lists independently sorted, Phase 2 (Algorithm~\ref{alg:primal_phase2}) greedily packs the GPU matrix, employing three critical primal-safeguard mechanisms to emulate exact ILP behavior:
-
-\begin{itemize}
-    \item \textbf{Lazy, Deficit-Bounded Preemption:} The algorithm fundamentally treats preemption strictly as an on-demand recourse rather than a proactive measure, eradicating catastrophic \textit{mass preemption}. If an admission candidate encounters a memory deficit, the scheduler executes Algorithm~\ref{alg:primal_lazy_evict} to evaluate a pure primal trade. It calculates whether the raw utility gained ($\text{NetUtil}_i$) strictly exceeds the combined preemption penalties ($\sum \gamma_j$) of the required victims. If the mathematical objective monotonically increases, the eviction is approved; furthermore, the eviction ceases the exact microsecond the physical deficit is satisfied.
-    \item \textbf{State Locking (Deadlock Prevention):} To prevent \textit{Liveness Deadlocks}---where the scheduler continually swaps the same two requests in and out on the same tick---the algorithm maintains a \texttt{SafeSet} and an \texttt{EvictedSet}. Once a sequence is admitted or evicted within a given step, its state is locked, mathematically preventing subsequent admission candidates from cannibalizing earlier, higher-density decisions.
-    \item \textbf{Token-Budget Fluid Chunking with Fixed-Charge Admission:}
-    A prefill chunk may be shortened to fit the remaining token budget, but shortening it does not reduce the Sarathi block manager's fixed admission-memory requirement. The scheduler therefore first checks whether the complete charge \(a_i^P\) fits. If it does, the selected chunk is
-    \[
-    x_i
-    =
-    \min
-    \left(
-        q_i,
-        B_{\mathrm{remaining}}
-    \right).
-    \]
-    If \(a_i^P\) does not fit, the prefill action is rejected unless sufficient memory is first recovered through legal preemption.
-\end{itemize}
 
 \section{Hierarchical Scheduling via Lagrangian Relaxation}
 \label{sec:hierarchical_scheduling}
 
-While the purely primal heuristics introduced in Section~\ref{sec:general_formulations} successfully bound the execution latency of the fast-path scheduler, they are fundamentally greedy algorithms. Because they evaluate requests using static, local utility weights, they lack a mathematical awareness of global, time-varying resource scarcity. Furthermore, solving the exact Myopic ILP (Equation~\ref{eq:myopic_ilp}) directly via Branch-and-Bound is computationally intractable within the 10 to 20-millisecond latency budget of the GPU iteration loop.
-
-To make the problem tractable while achieving near-optimal system throughput, state-of-the-art serving systems utilize Time-Scale Separation (also known as Hierarchical Scheduling). By dualizing the global capacity constraints (compute bandwidth ($B_{\max}$), sequence concurrency ($S_{\max}$), and physical memory ($M_{\mathrm{avail}}(t)$)), we apply Lagrangian Relaxation to decouple the system into independent, request-level subproblems. This approach splits the scheduling architecture into two distinct components: an asynchronous strategic Slow Path, and a reactive tactical Fast Path.
+At a fixed scheduler step, the shared constraints in Equation~\ref{eq:myopic_ilp} couple the requests. Assigning a price to each shared constraint lets us evaluate actions request by request and bound the optimal utility of the step. Constructing a legal integer batch from those scores is a separate scheduling problem.
 
 % While the formulations presented in Section~\ref{sec:general_formulations} mathematically capture the ideal scheduling logic, solving an ILP or evaluating an expected-value MPC requires seconds or minutes. In continuous batching, the fast-path iteration loop executes in approximately $10$ to $20$ milliseconds. Evaluating heavy mathematics at every decode step is computationally intractable and would stall the GPU forward pass. To bridge this gap, state-of-the-art serving systems utilize Time-Scale Separation (also known as Hierarchical Scheduling). This approach decouples the \textit{strategic planning} from the \textit{tactical execution}.
 
@@ -701,344 +523,308 @@ To make the problem tractable while achieving near-optimal system throughput, st
 \subsection{Explicit Formulation of the Lagrangian Dual}
 \label{subsec:lagrangian_dual}
 
-We introduce a vector of non-negative Lagrangian multipliers (shadow prices) $\boldsymbol{\lambda} = [\lambda_B, \lambda_S, \lambda_M]^\top \ge \mathbf{0}$, corresponding to the compute, concurrency, and memory constraints (Eqs.~\ref{eq:p_compute}, \ref{eq:p_concurrency}, \ref{eq:p_memory}) respectively. The relaxed Lagrangian function $\mathcal{L}$ incorporates these capacity constraints into the objective function:
-\begin{align}
-    \mathcal{L}
-    (\mathbf{x},\mathbf{y},\mathbf{z},\mathbf{I}^P,\boldsymbol{\lambda})
-    &=
-    \sum_{i\in U_t}
-    \left(
-        \alpha_i y_i+\beta_i x_i
-    \right)
-    -
-    \sum_{i\in\mathcal{Z}_t}
-    \gamma_i z_i
-    \nonumber\\
-    &\quad
-    +
-    \lambda_B
-    \left(
-        B_{\max}
-        -
-        \sum_{i\in U_t}(x_i+y_i)
-    \right)
-    \nonumber\\
-    &\quad
-    +
-    \lambda_S
-    \left(
-        S_{\max}
-        -
-        \sum_{i\in U_t}(I_i^P+y_i)
-    \right)
-    \nonumber\\
-    &\quad
-    +
-    \lambda_M
-    \left(
-        M_{\mathrm{avail}}(t)
-        -
-        \sum_{i\in U_t}
-        \left(
-            a_i^P I_i^P+c_i^D y_i
-        \right)
-        +
-        \sum_{i\in\mathcal{Z}_t}
-        c_i^Z z_i
-    \right).
-\end{align}
-By rearranging the terms, we factor out the constants and perfectly separate the Lagrangian into a sum of independent functions for each request $i$:
-\begin{equation}
-    \mathcal{L}(\mathbf{x}, \mathbf{y}, \mathbf{z}, \mathbf{I}^P, \boldsymbol{\lambda}) = \lambda_B B_{\max} + \lambda_S S_{\max} + \lambda_M M_{\mathrm{avail}}(t) + \sum_{i \in U_t} L_i(x_i, y_i, z_i, I_i^P, \boldsymbol{\lambda})
-\end{equation}
-where the request-specific isolated Lagrangian score $L_i$ is defined as:
+Fix a validated snapshot with arrived unfinished work. Let \(f\) denote its objective in Equation~\ref{eq:myopic_ilp_obj}. Assign nonnegative multipliers \(\lambda_B,\lambda_S,\lambda_M,\lambda_D,\lambda_N,\lambda_P\) to token use, execution count, final memory, the decode-start check, resident count, and useful progress, respectively. Assign \(\mu_i\ge0\) to the admission watermark row of each waiting request \(i\in\mathcal Q_t\). Set \(\mu_i=0\) outside \(\mathcal Q_t\), and take all \(\mu_i=0\) when \(h=0\), since the watermark rows are then redundant. Write \(\boldsymbol\lambda\) for the full collection of multipliers.
+
+Let \(E=\sum_{i\in U_t}(I_i^P+y_i)\) count executions and let \(N=|\mathcal R_t|-\sum_{i\in\mathcal R_t}z_i+\sum_{i\in\mathcal Q_t}I_i^P\) count residents after the actions. The free blocks before decode are \(H=F+\sum_{i\in\mathcal R_t}c_i^Zz_i-\sum_{i\in U_t}a_i^P I_i^P\). Adding the price times the slack of each shared constraint to \(f\) gives
+\[
+\begin{aligned}
+\mathcal L
+={}& f+\lambda_B\Bigl(B_{\max}-\sum_{i\in U_t}(x_i+y_i)\Bigr)
+       +\lambda_S(S_{\max}-E)\\
+ &+\lambda_M\Bigl(H-\sum_{i\in U_t}c_i^D y_i\Bigr)
+       +\lambda_D\Bigl(S_{\max}H-\sum_{i\in U_t}y_i\Bigr)\\
+ &+\sum_{i\in\mathcal Q_t}\mu_i(H-hI_i^P)
+       +\lambda_N(N_{\max}-N)+\lambda_P(E-1).
+\end{aligned}
+\]
+The progress term gives a credit for execution because its constraint is a lower bound. The coefficient of \(H\) is
+\[
+    p_H=\lambda_M+S_{\max}\lambda_D+\sum_{i\in\mathcal Q_t}\mu_i.
+\]
+Thus a block released before prefill helps meet the memory, decode-start, and watermark checks. A block consumed by decode enters only the final-memory check.
+
+\paragraph{Request scores.}
+Let \(\mathcal A_i\) contain the integer actions available to request \(i\) under its eligibility, chunk bounds, and mutual exclusion in Equation~\ref{eq:myopic_ilp}. Idle is always available. Write \(w_i=\mathbf 1\{i\in\mathcal Q_t\}\). Substituting for \(H,E,N\) and collecting the terms for request \(i\) gives the following score for each eligible action \(a\):
 \begin{equation}
 \label{eq:exact_lagrangian_score}
-\begin{aligned}
-L_i
-={}&
-\underbrace{
-\left(
-    \alpha_i-\lambda_B-\lambda_S-\lambda_Mc_i^D
-\right)y_i
-}_{\text{Marginal Decode Value}}
-+
-\underbrace{
-\left(
-    \beta_i-\lambda_B
-\right)x_i
-}_{\text{Marginal Prefill-Token Value}}
-\\
-&-
-\underbrace{
-\left(
-    \lambda_S+\lambda_Ma_i^P
-\right)I_i^P
-}_{\text{Fixed Prefill-Action Cost}}
--
-\underbrace{
-\left(
-    \gamma_i-\lambda_Mc_i^Z
-\right)z_i
-}_{\text{Net Preemption Cost}}.
-\end{aligned}
+L_i(a,\boldsymbol\lambda)=
+\begin{cases}
+0 & \text{idle},\\
+\alpha_i-\lambda_B-\lambda_S-\lambda_M c_i^D-\lambda_D+\lambda_P
+    & \text{decode},\\
+(\beta_i-\lambda_B)x-\lambda_S-p_H a_i^P-w_i\lambda_N-h\mu_i+\lambda_P
+    & \text{prefill } x \text{ tokens},\\
+-\gamma_i+p_H c_i^Z+\lambda_N & \text{preempt}.
+\end{cases}
 \end{equation}
+A preemption releases one resident place even when \(c_i^Z=0\). A decode with \(c_i^D=0\) still incurs the decode-start price. For prefill, the admission charge is fixed for every integer \(1\le x\le q_i\). The score is linear in \(x\), so its maximum occurs at \(q_i\) if \(\beta_i>\lambda_B\) and at \(1\) if \(\beta_i<\lambda_B\). All lengths tie at equality.
 
-Let $\mathcal{F}_{\text{local}}$ denote the feasible region defined by the variable domains, preemption eligibility, and local state constraints (Eqs.~\ref{eq:p_chunked}, \ref{eq:p_prefill_eligibility}, \ref{eq:p_causality}, \ref{eq:p_mutex}). The \textbf{Dual Function} is defined by maximizing the Lagrangian over this local region:
-\begin{equation}
-    g(\boldsymbol{\lambda}) = \max_{(\mathbf{x}, \mathbf{y}, \mathbf{z}, \mathbf{I}^P) \in \mathcal{F}_{\text{local}}} \mathcal{L}(\mathbf{x}, \mathbf{y}, \mathbf{z}, \mathbf{I}^P, \boldsymbol{\lambda})
-\end{equation}
-The \textbf{Lagrangian Dual Problem} seeks the tightest upper bound on the primal optimal value by minimizing the dual function over all non-negative shadow prices:
-\begin{equation}
-    \min_{\boldsymbol{\lambda} \ge \mathbf{0}} g(\boldsymbol{\lambda})
-\end{equation}
+\paragraph{Dual bound.}
+What remains after collecting the request scores is the constant
+\[
+ C(\boldsymbol\lambda)=\lambda_B B_{\max}+\lambda_S S_{\max}
+      +p_H F+\lambda_N(N_{\max}-|\mathcal R_t|)-\lambda_P.
+\]
+At fixed prices, maximizing \(\mathcal L\) over the local actions amounts to maximizing each request score independently. The dual function and dual problem are
+\[
+ g(\boldsymbol\lambda)=C(\boldsymbol\lambda)
+      +\sum_{i\in U_t}\max_{a\in\mathcal A_i}L_i(a,\boldsymbol\lambda),
+ \qquad \min_{\boldsymbol\lambda\ge0}g(\boldsymbol\lambda).
+\]
+Every shared constraint has nonnegative slack on a feasible integer plan \(p\). Hence \(f(p)\le\mathcal L(p,\boldsymbol\lambda)\le g(\boldsymbol\lambda)\) for every nonnegative price vector.
 
-\subsection{The Slow Path: Strategic Planner via Subgradient Descent}
+When the LP relaxation in Section~\ref{subsec:lp_relaxation} is feasible, its optimal value equals \(\min_{\boldsymbol\lambda\ge0}g(\boldsymbol\lambda)\). To see this, consider one request in the relaxation. Its indicators \(I_i^P,y_i,z_i\) give the weights on prefill, decode, and preemption. The unused weight \(1-I_i^P-y_i-z_i\) belongs to idle. Ineligible actions have zero weight. If \(I_i^P>0\), the mean chunk length \(x_i/I_i^P\) lies in \([1,q_i]\) and can be obtained by mixing the endpoint chunks. If \(I_i^P=0\), then \(x_i=0\). Thus the local LP region is exactly the convex hull of \(\mathcal A_i\). A linear score has the same maximum on either set. The LP therefore has the same dual function when its shared constraints are priced, and LP strong duality gives the equality.
+
+For any feasible integer plan \(p\), the difference \(g(\boldsymbol\lambda)-f(p)\) bounds its loss relative to the integer optimum on this snapshot. The LP bound can exceed the integer optimum. Even at optimal prices, independently selected local maximizers can violate a shared constraint.
+
+\subsection{The Slow Path: Updating Resource Prices}
 \label{subsec:slow_path}
 
+The slow path estimates prices for one fixed snapshot. At each evaluation it selects at least one execution and at most \(S_{\max}\). This enforces useful progress and the execution limit directly. Let \(\boldsymbol\theta\) collect the remaining prices for tokens, final memory, decode start, resident count, and the admission watermark rows. Define \(L_i^0(a,\boldsymbol\theta)\) by setting \(\lambda_S=\lambda_P=0\) in Equation~\ref{eq:exact_lagrangian_score}. The reduced dual function is
+\[
+\begin{aligned}
+ C_0(\boldsymbol\theta)&=\lambda_B B_{\max}+p_H F
+                         +\lambda_N(N_{\max}-|\mathcal R_t|),\\
+ G(\boldsymbol\theta)&=C_0(\boldsymbol\theta)
+    +\max_{\substack{a_i\in\mathcal A_i\ (i\in U_t)\\1\le E\le S_{\max}}}
+       \sum_{i\in U_t}L_i^0(a_i,\boldsymbol\theta).
+\end{aligned}
+\]
+Here \(p_H=\lambda_M+S_{\max}\lambda_D+\sum_{i\in\mathcal Q_t}\mu_i\) still includes the decode-start and watermark prices. Every feasible integer plan is included in this maximization and has nonnegative slack in the priced rows, so \(G(\boldsymbol\theta)\) is an upper bound for \(\boldsymbol\theta\ge0\).
+
+\paragraph{Maximization at fixed prices.}
+For each request, find its best action among idle and eligible preemption. For a request with an eligible execution action, find its best execution score, using the endpoint rule above for prefill. Let \(\Delta_i\) be this score minus the score of its best non-execution action. Take all requests with positive gains, stopping at the largest \(S_{\max}\) gains if necessary. If none is positive, choose one request with the largest gain. If no execution action is eligible, report that useful progress is impossible and stop before evaluating \(G\). Each chosen request takes its best execution action and every other request takes its best non-execution action. The objective has a fixed contribution from the non-execution choices and one gain for each selected execution, so this rule maximizes it exactly. For example, with gains \(5,2,-1\) and two places, select the first two requests. With gains \(-3,-1\), select the second request to meet the progress constraint. A fixed order can break ties. With \(u=|U_t|\) and \(m\) eligible execution candidates, sorting costs \(O(u+m\log m)\) per evaluation. A bounded heap can select the largest gains in \(O(u+m\log(1+\min\{m,S_{\max}\}))\) time when \(m\ge1\).
+
+\paragraph{Relation to the fully priced dual.}
+For fixed \(\boldsymbol\theta\), \(G(\boldsymbol\theta)\le g(\boldsymbol\lambda)\) for every \(\lambda_S,\lambda_P\ge0\), since their slack terms are nonnegative on the plans used by \(G\). Equality is attained by the following choice. If more than \(S_{\max}\) gains are positive, use \(\lambda_S\) equal to the \(S_{\max}\)-th largest gain and \(\lambda_P=0\). If there are between one and \(S_{\max}\) positive gains, use both prices zero. If all gains are nonpositive, use \(\lambda_S=0\) and \(\lambda_P=-\max_i\Delta_i\), where the maximum is over eligible execution candidates. These prices shift each gain by \(-\lambda_S+\lambda_P\). With the selected actions breaking any resulting ties, each request maximizes its full score and both added slack terms vanish. Thus \(G(\boldsymbol\theta)=\min_{\lambda_S,\lambda_P\ge0}g(\boldsymbol\lambda)\). Minimizing \(G\) preserves the PH1 LP optimal bound when the LP is feasible.
+
+\paragraph{Price updates and stopping.}
+For an exact maximizing plan \(\hat p\), the slacks of the priced rows form a subgradient of \(G\). Indeed, at any other prices the score of \(\hat p\) is affine in the prices and is a lower bound on \(G\) there. Write \(r(\hat p)\) for the negative of this slack vector. For the selected actions, the residuals are
+\[
+\begin{aligned}
+r_B &= \sum_{i\in U_t}(\hat x_i+\hat y_i)-B_{\max}, &
+r_M &= \sum_{i\in U_t}c_i^D\hat y_i-\hat H,\\
+r_D &= \sum_{i\in U_t}\hat y_i-S_{\max}\hat H, &
+r_N &= \hat N-N_{\max},\\
+r_{\mu_i} &= h\hat I_i^P-\hat H && (i\in\mathcal Q_t).
+\end{aligned}
+\]
+Omit the watermark entries when \(h=0\). A violated row has positive residual and its price increases. Any exact maximizing plan, including one chosen at a tie, gives a valid update.
+
 \begin{algorithm}[!ht]
-\caption{Slow Path: Strategic Subgradient Descent Planner}
+\caption{Slow Path: Projected Subgradient Updates}
 \label{alg:slow_path}
 \begin{algorithmic}[1]
-\Procedure{UpdateShadowPrices}{$U_t, B_{\max}, S_{\max}, M_{\mathrm{avail}}, \text{max\_iter}, \eta$}
-    \State $\boldsymbol{\lambda}^{(0)} \gets [0, 0, 0]^\top$
-    \For{$k = 0$ \textbf{to} $\text{max\_iter} - 1$}
-        \State $\hat{\mathbf{x}}, \hat{\mathbf{y}}, \hat{\mathbf{z}}, \hat{\mathbf{I}}^P \gets \mathbf{0}$
-        
-        \State \Comment{1. Solve the relaxed independent subproblems}
-        \For{$i \in U_t$}
-            \State Compute valid local actions satisfying $\mathcal{F}_{\text{local}}$ (Eqs.~\ref{eq:p_chunked}, \ref{eq:p_prefill_eligibility}, \ref{eq:p_causality}, \ref{eq:p_mutex})
-            \State Select $(\hat{x}_i, \hat{y}_i, \hat{z}_i, \hat{I}_i^P)$ that maximizes $L_i(\cdot, \boldsymbol{\lambda}^{(k)})$ using Eq.~\ref{eq:exact_lagrangian_score}
-        \EndFor
-        
-        \State \Comment{2. Calculate constraint violations (subgradients)}
-        \State $\nabla_{\lambda_B} \gets \sum_{i} (\hat{x}_i + \hat{y}_i) - B_{\max}$
-        \State $\nabla_{\lambda_S} \gets \sum_{i} (\hat{I}_i^P + \hat{y}_i) - S_{\max}$
-        \State \(\nabla_{\lambda_M} \gets \sum_{i \in U_t} (a_i^P \hat{I}_i^P + c_i^D \hat{y}_i) - \sum_{i \in \mathcal{Z}_t} c_i^Z \hat{z}_i - M_{\mathrm{avail}}\)
-        
-        \State \Comment{3. Check stopping criteria}
-        \If{$\nabla_{\lambda_B} \le 0$ \textbf{and} $\nabla_{\lambda_S} \le 0$ \textbf{and} $\nabla_{\lambda_M} \le 0$ \textbf{and} $(\boldsymbol{\lambda}^{(k)} \cdot \nabla \approx 0)$}
-            \State \textbf{break} \Comment{Converged to optimal dual variables}
+\Procedure{UpdateShadowPrices}{snapshot, initial prices, step sizes, evaluation budget}
+    \For{\(k=0,\ldots,K-1\)}
+        \State Compute \(G(\boldsymbol\theta^{(k)})\) and a maximizing action vector \(\hat p\)
+        \State Keep the prices with the smallest evaluated bound so far
+        \If{the gap test succeeds or this is the last evaluation}
+            \State \textbf{return} the retained prices and their bound
         \EndIf
-        
-        \State \Comment{4. Project and update multipliers}
-        \State $\lambda_B^{(k+1)} \gets \max(0, \lambda_B^{(k)} + \eta \cdot \nabla_{\lambda_B})$
-        \State $\lambda_S^{(k+1)} \gets \max(0, \lambda_S^{(k)} + \eta \cdot \nabla_{\lambda_S})$
-        \State $\lambda_M^{(k+1)} \gets \max(0, \lambda_M^{(k)} + \eta \cdot \nabla_{\lambda_M})$
+        \State \(\boldsymbol\theta^{(k+1)}\gets
+            [\boldsymbol\theta^{(k)}+\eta_k r(\hat p)]_+\)
     \EndFor
-    \State \textbf{return} $\boldsymbol{\lambda}^* \gets \boldsymbol{\lambda}^{(k)}$ \Comment{Publish to the Fast Path}
 \EndProcedure
 \end{algorithmic}
 \end{algorithm}
 
+Start from nonnegative prices, use positive step sizes \(\eta_k\), and allow \(K\ge1\) evaluations. The projection \([\,\cdot\,]_+\) takes the coordinatewise maximum with zero. If any validated integer plan for the same snapshot has utility \(v\), the best evaluated bound minus \(v\) bounds that plan's loss. A gap at most \(\varepsilon\) certifies a loss of at most \(\varepsilon\). In particular, a feasible maximizer with zero price times slack in every priced row attains the bound. If the budget runs out, the best evaluated value remains an upper bound, with no guarantee that the prices are optimal. Exact maximization is needed for these evaluations. Evaluating only a candidate plan can understate the bound.
 
-The Dual Problem is convex, but $g(\boldsymbol{\lambda})$ is non-differentiable due to the discrete maximization. Therefore, we solve it in a background thread using the \textbf{Projected Subgradient Method}. 
-
-Because the slow path operates asynchronously (typically executing every $100$ to $500$ milliseconds), it can afford to perform iterative optimization. At each iteration $k$, given a set of multipliers $\boldsymbol{\lambda}^{(k)}$, the slow path calculates the conditionally optimal actions for each request by independently maximizing Eq.~\ref{eq:exact_lagrangian_score}. It then calculates the subgradient vector $\nabla g(\boldsymbol{\lambda}^{(k)})$, which corresponds directly to the degree of physical constraint violation. If a resource is oversubscribed (e.g., the sum of requested tokens exceeds $B_{\max}$), the respective shadow price is increased, penalizing the use of that resource in the next iteration. The pseudocode for the slow path is outlined in Algorithm~\ref{alg:slow_path}.
-
-\begin{remark}
-    Note that the shadow prices also be computed by directly solving the LP relaxation of the primal problem (see Section~\ref{subsec:lp_relaxation}) using SciPy and extracting the dual variables. Need to check which approach is faster in practice.
-\end{remark}
+Prices and local scores can guide later recovery. The maximizer used for the update can violate the priced constraints. The width and progress prices can be reconstructed as above when the full price vector is needed. A stored vector can also initialize a new snapshot after matching rows by identity and initializing new rows to zero. A bound for the new snapshot requires a fresh evaluation using its actions and constraints. Solving the PH1 LP and reading its row multipliers gives a reference for prices and the optimal LP bound on the same feasible snapshot. The time to reach a useful bound and the effect on schedule quality require measurement.
 
 
-\subsection{The Fast Path: Two-Phase Primal Recovery and Lazy Extraction}
+\subsection{The Fast Path: Constructing a Feasible Batch}
 \label{subsec:fast_path}
 
-While the dual problem cleanly identifies the optimal resource prices $\boldsymbol{\lambda}^*$, extracting a strict primal-feasible schedule from the continuous dual solution is non-trivial. Because the primal variables are integers, there exists a \textit{duality gap}. Simply executing the actions that maximize the absolute Lagrangian score $L_i$ often violates hard hardware boundaries or triggers catastrophic operational hazards (such as mass preemption or liveness deadlocks) if the asynchronous slow path lags and publishes stale shadow prices.
+Algorithm~\ref{alg:fast_path_main} builds an integer batch from the current snapshot and the slow-path prices. Algorithms~\ref{alg:fast_path_scores}, \ref{alg:fast_path_trial}, and~\ref{alg:fast_path_finish} rank candidates, try one execution, and check the final batch.
 
-To correctly bridge the duality gap within a microsecond latency budget, the fast-path iteration loop must abandon the absolute Lagrangian score as a rigid sorting metric. Instead, it utilizes $\boldsymbol{\lambda}^*$ as a \textbf{universal exchange rate} to compress the orthogonal multi-dimensional knapsack constraints ($B_{\max}, S_{\max}, M_{\mathrm{avail}}$) into a scalar opportunity cost. The extraction is then executed via a highly robust, two-phase dual-descent algorithm.
+\paragraph{Inputs shared by the procedures.}
+The validated snapshot \(\mathsf S_t\) supplies the following data for step \(t\).
+\begin{itemize}
+    \item \(U_t\) contains all unfinished requests. The sets \(\mathcal R_t,\mathcal Q_t\) contain resident and arrived waiting requests. The sets \(\mathcal P_t,\mathcal D_t,\mathcal Z_t\) identify requests eligible to prefill, decode, and be preempted, respectively.
+    \item \(B_{\max}\) is the token budget. \(S_{\max}\) and \(N_{\max}\) bound executing and resident requests, respectively. \(F\) counts the free KV-cache blocks before any actions, and \(h\) is the number of blocks an admission must leave free before decode.
+    \item For request \(i\), \(q_i=\min\{P_i^{\mathrm{rem}},C_{\max}\}\) is its prefill chunk limit, given its remaining prefill tokens and the global chunk limit. The rewards \(\alpha_i,\beta_i\) are per decode and per prefill token, and \(\gamma_i\) is its preemption penalty. A positive prefill chunk allocates \(a_i^P\) blocks, a decode allocates \(c_i^D\) blocks, and preemption releases \(c_i^Z\) blocks.
+    \item \(\pi_i^E,\pi_i^Z\) are the service and victim ranks for eligible requests. Smaller ranks come first, and the request identifier \(i\) breaks remaining ties. The absolute and relative objective tolerances \(\epsilon_{\mathrm{abs}},\epsilon_{\mathrm{rel}}\) are those of PH1.
+\end{itemize}
+The vector \(\boldsymbol\theta\) contains finite nonnegative prices \(\lambda_B,\lambda_M,\lambda_D,\lambda_N\) for tokens, final memory, decode start, and resident places, and prices \(\mu_i\) for the waiting requests' watermark rows. For prices from an earlier snapshot, match rows by identity and use zero for missing prices as in Section~\ref{subsec:slow_path}. Use current snapshot data in every calculation. If a calculation produces a nonfinite value, report a numerical failure.
+
+\paragraph{Inputs passed between procedures.}
+\(L_E,L_Z\) are the execution and victim orders. The preferred prefill length of request \(i\) is \(\ell_i\), with zero for decode candidates. To try one request, pass its identifier \(i\), its preferred length, and the victim order. The sets \(\mathcal E_P,\mathcal E_D,\mathcal V\) hold accepted prefills, decodes, and victims. Their running totals \(b,H,N,m,A\) are the remaining tokens, free blocks before decode, resident count, total decode block demand, and a flag equal to one when the plan admits any waiting request. The final check takes the accepted sets and the vector \(\mathbf x\) of prefill lengths, which has zero for each request outside \(\mathcal E_P\).
 
 \begin{algorithm}[htbp]
-\caption{Fast Path: Tactical Iteration Scheduler (Two-Phase Primal Recovery)}
+\caption{Price-guided whole-action recovery}
 \label{alg:fast_path_main}
 \begin{algorithmic}[1]
-\Procedure{ScheduleNextStep}{$U_t, \boldsymbol{\lambda}^*, B_{\max}, S_{\max}, M_{\mathrm{avail}}, C_{\max}$}
-    
-    \State \Comment{Phase 1: Valuation and Decoupled Sorting (Alg. \ref{alg:phase1_sorting})}
-    \State \Comment{Reduces MDKP constraints to scalar densities and isolates preemptions}
-    \State $\texttt{Admissions}, \texttt{Preempts} \gets \text{RankCandidates}(U_t, \boldsymbol{\lambda}^*, C_{\max})$
-    
-    \State \Comment{Phase 2: Lazy Packing and Fluid Extraction (Alg. \ref{alg:phase2_extraction})}
-    \State \Comment{Packs GPU, applying fluid chunking and deficit-bounded preemptions}
-    \State $\texttt{Batch} \gets \text{ExtractPrimalSchedule}(\texttt{Admissions}, \texttt{Preempts}, \boldsymbol{\lambda}^*, B_{\max}, S_{\max}, M_{\mathrm{avail}})$
-    
-    \State \Comment{Return the unified execution plan for the current iteration}
-    \State \textbf{return} $\texttt{Batch}$
-\EndProcedure
-\end{algorithmic}
-\end{algorithm}
-
-\begin{algorithm}[t]
-\caption{Phase 1: Valuation \& Sorting (Dimensionality Reduction)}
-\label{alg:phase1_sorting}
-\begin{algorithmic}[1]
-\Procedure{RankCandidates}{$U_t, \boldsymbol{\lambda}^*, C_{\max}$}
-    \State $\texttt{AdmissionsList} \gets \emptyset$
-    \State $\texttt{PreemptList} \gets \emptyset$
-    
-    \For{$i \in U_t$}
-        \State \Comment{1. Evaluate Capacity Producers (Preemption Candidates)}
-        \If{$i\in\mathcal{Z}_t$ \textbf{and} $c_i^Z>0$}
-            \State $r_i \gets \gamma_i / c_i^Z$ \Comment{Penalty per block of memory freed}
-            \State $\texttt{PreemptList}.\text{append}(\langle i, r_i \rangle)$
+\Procedure{RecoverBatch}{$\mathsf S_t,\boldsymbol\theta$}
+    \Statex \(\triangleright\) \textit{Return idle when no unfinished request has arrived.}
+    \If{\(\mathcal R_t\cup\mathcal Q_t=\emptyset\)}
+        \State \Return \textsc{Idle}
+    \EndIf
+    \Statex \(\triangleright\) \textit{Rank the candidates and initialize an empty batch.}
+    \State \((L_E,L_Z,\boldsymbol\ell)\gets\Call{RankActions}{\mathsf S_t,\boldsymbol\theta}\)
+    \State \(\mathcal E_P,\mathcal E_D,\mathcal V\gets\emptyset\), \(\mathbf x\gets\mathbf 0\)
+    \State \((b,H,N,m,A)\gets(B_{\max},F,|\mathcal R_t|,0,0)\)
+    \For{\(i\) in \(L_E\)}
+        \Statex \(\triangleright\) \textit{Stop when the batch is full. Skip requests already marked for preemption.}
+        \If{\(b=0\) or \(|\mathcal E_P|+|\mathcal E_D|=S_{\max}\)}
+            \State \textbf{break}
         \EndIf
-        
-        \State \Comment{2. Evaluate Capacity Consumers (Admission Candidates)}
-        \If{$i\in\mathcal{D}_t$}
-            \State \Comment{Decode Candidate}
-            \State $\text{Cost}_i \gets \lambda_B^* \cdot 1 + \lambda_S^* \cdot 1 + \lambda_M^* \cdot c_i^D$
-            \State $\rho_i \gets \alpha_i / \text{Cost}_i$
-            \State $\texttt{AdmissionsList}.\text{append}(\langle i, \text{Decode}, \rho_i, \text{chunk}=1 \rangle)$
-            
-        \ElsIf{$i\in\mathcal{P}_t$}
-            \State \Comment{Prefill Candidate}
-            \State $\hat{x}_i \gets q_i$ \Comment{Evaluate based on ideal max chunk}
-            \State \(\text{Cost}_i \gets \lambda_B^* \hat{x}_i + \lambda_S^* + \lambda_M^* a_i^P\)
-            \State $\rho_i \gets (\beta_i \cdot \hat{x}_i) / \text{Cost}_i$
-            \State $\texttt{AdmissionsList}.\text{append}(\langle i, \text{Prefill}, \rho_i, \text{chunk}=\hat{x}_i \rangle)$
+        \If{\(i\in\mathcal V\)}
+            \State \textbf{continue}
         \EndIf
-    \EndFor
-    
-    \State \Comment{3. Sort queues based on optimal fractional knapsack logic}
-    \State $\texttt{AdmissionsList}.\text{sort(key}=\rho, \text{descending=True)}$ \Comment{Highest value density first}
-    \State $\texttt{PreemptList}.\text{sort(key}=r, \text{descending=False)}$ \Comment{Cheapest penalty ratio first}
-    
-    \State \textbf{return} $\texttt{AdmissionsList}, \texttt{PreemptList}$
-\EndProcedure
-\end{algorithmic}
-\end{algorithm}
-
-
-\paragraph{Phase 1: Valuation and Decoupled Sorting (Dimensionality Reduction)}
-The fundamental flaw in naive greedy extraction is mixing capacity consumers (Admissions) with capacity producers (Preemptions) in a single sorted queue. This triggers structural \textit{Priority Inversion}, where high-value requests are rejected due to capacity limits before the scheduler evaluates preemptions lower in the list that could have freed the necessary space. 
-
-
-
-To resolve this, Phase 1 (Algorithm~\ref{alg:phase1_sorting}) strictly isolates the queues:
-\begin{itemize}
-    \item \textbf{Admissions List (Capacity Consumers):} For decode and prefill actions, we calculate the Composite Shadow Cost $W_i = \lambda_B^* \Delta B_i + \lambda_S^* \Delta S_i + \lambda_M^* \Delta M_i$. Requests are sorted in descending order of their \textbf{Generalized Value Density} ($\rho_i = \text{Utility}_i / W_i$). By sorting on density rather than absolute score, the scheduler resolves \textit{Absolute Score Bias}, ensuring that massive, resource-heavy prompts do not artificially starve small, highly-efficient decode requests.
-    \item \textbf{Preemption List (Capacity Producers):} Actively running sequences are evaluated strictly as potential victims. They are sorted in ascending order of their \textbf{Penalty Ratio} ($r_i = \gamma_i / c_i^Z$), representing the lowest utility penalty incurred per physical memory block recovered.
-\end{itemize}
-
-\paragraph{Phase 2: Lazy Packing and Fluid Extraction}
-With the sorted lists, Phase 2 (Algorithm~\ref{alg:phase2_extraction}) greedily packs the GPU matrix, employing two critical primal-safeguard mechanisms to ensure $100\%$ hardware utilization and strictly bounds eviction behavior.
-
-\begin{itemize}
-    \item \textbf{Lazy, Deficit-Bounded Preemption:} Rather than proactively evicting sequences when the dual price $\lambda_M^*$ spikes (which causes catastrophic \textit{Mass Preemption}), the algorithm treats preemption strictly as an on-demand recourse. The scheduler only pulls from the Preemption List if a high-density admission candidate encounters a memory deficit. It evaluates a profitable trade—whether the net primal utility of the incoming sequence exceeds the primal penalty ($\sum \gamma_j$) of the required victims. The eviction ceases the exact microsecond the memory deficit is satisfied.
-    \item \textbf{Token-Budget Fluid Chunking with Fixed-Charge Admission:}
-    A prefill chunk may be shortened to fit the remaining token budget, but shortening it does not reduce the Sarathi block manager's fixed admission-memory requirement. The scheduler therefore first checks whether the complete charge \(a_i^P\) fits. If it does, the selected chunk is
-    \[
-    x_i
-    =
-    \min
-    \left(
-        q_i,
-        B_{\mathrm{remaining}}
-    \right).
-    \]
-    If \(a_i^P\) does not fit, the prefill action is rejected unless sufficient memory is first recovered through legal preemption.
-\end{itemize}
-
-\begin{algorithm}[htpb]
-\caption{Phase 2: Lazy Packing \& Fluid Extraction}
-\label{alg:phase2_extraction}
-\begin{algorithmic}[1]
-\Procedure{ExtractPrimalSchedule}{$\texttt{Admissions}, \texttt{Preempts}, \boldsymbol{\lambda}^*, B_{\max}, S_{\max}, M_{\mathrm{avail}}$}
-    \State $\texttt{Batch} \gets \emptyset$
-    \State $\texttt{SafeSet} \gets \emptyset$ \Comment{Protects admitted requests from priority-inversion preemption}
-    
-    \For{$\langle i, \text{State}, \rho_i, \hat{x}_i \rangle \in \texttt{Admissions}$}
-        \If{$S_{\max} < 1$} \textbf{continue} \EndIf \Comment{Strict concurrency check}
-        \If{$i$ has been preempted previously in this loop} \textbf{continue} \EndIf
-        
-        \State \Comment{1. Cap requested tokens by purely available Bandwidth (Compute)}
-        \State $x_i^* \gets \min(\hat{x}_i, B_{\max})$
-        \If{$x_i^* == 0$} \textbf{continue} \EndIf
-        
-        \State \Comment{2. Check Memory Bottleneck \& trigger Lazy Preemption if required}
-        \State \(M_{\text{req}} \gets\) (\(c_i^D\) \textbf{if} \(\text{State} == \text{Decode}\) \textbf{else} \(a_i^P\))
-        \State $\text{Deficit} \gets M_{\text{req}} - M_{\mathrm{avail}}$
-        
-        \If{$\text{Deficit} > 0$}
-            \State \Comment{Calculate Net Value (Utility minus compute shadow costs)}
-            \State $\text{NetValue}_i \gets (\text{Utility}(i, x_i^*) - \lambda_B^* \cdot x_i^* - \lambda_S^* \cdot 1)$
-            \State \Comment{Try eviction (Alg. \ref{alg:lazy_evict})}
-            \State $\texttt{success}, \texttt{victims} \gets \text{TryLazyEvict}(\text{Deficit}, \text{NetValue}_i, \texttt{Preempts}, \texttt{SafeSet})$ 
-            \If{\texttt{success}}
-                \State \text{Evict}(\texttt{victims})
-                \State $M_{\mathrm{avail}} \gets M_{\mathrm{avail}} + \sum_{j \in \texttt{victims}} c_j^Z$
-            \EndIf
+        \Statex \(\triangleright\) \textit{Check the trial before changing any accepted actions.}
+        \State \(T_i\gets\Call{TryAction}{\mathsf S_t,i,\ell_i,L_Z,\mathcal E_P,\mathcal E_D,\mathcal V,b,H,N,m,A}\)
+        \If{\(T_i=\textsc{Reject}\)}
+            \State \textbf{continue}
         \EndIf
-        
-        \State \Comment{3. Fluid Chunking: Take whatever memory we have (even if preemption failed)}
-        \If{$\text{State} == \text{Decode}$}
-            \State $x_i \gets 1$ \textbf{if} $M_{\mathrm{avail}} \ge c_i^D$ \textbf{else} $0$
+        \Statex \(\triangleright\) \textit{Commit the execution, its victims, and the resulting totals together.}
+        \State Unpack \(T_i\) as \((x,y,W,H',N',m',A')\).
+        \If{\(y=1\)}
+            \State \(\mathcal E_D\gets\mathcal E_D\cup\{i\}\)
         \Else
-            \State \(x_i \gets x_i^*\) \textbf{if} \(M_{\mathrm{avail}} \ge a_i^P\) \textbf{else} \(0\) \Comment{Fixed-charge prefill admission}
+            \State \(\mathcal E_P\gets\mathcal E_P\cup\{i\}\), \(x_i\gets x\)
         \EndIf
-        
-        \State \Comment{4. Admission Commitment}
-        \If{$x_i > 0$}
-            \State $\texttt{Batch}.\text{append}(\langle i, \text{State}, x_i \rangle)$
-            \State $\texttt{SafeSet}.\text{add}(i)$ \Comment{Protect $i$ from being cannibalized by later admissions}
-            \State $B_{\max} \gets B_{\max} - x_i$
-            \State $S_{\max} \gets S_{\max} - 1$
-            \State \(M_{\mathrm{avail}} \gets M_{\mathrm{avail}} - (a_i^P \textbf{ if } \text{State} == \text{Prefill} \textbf{ else } c_i^D)\)
-        \EndIf
+        \State \(\mathcal V\gets\mathcal V\cup W\), \((b,H,N,m,A)\gets(b-x-y,H',N',m',A')\)
     \EndFor
-    
-    \State \textbf{return} $\texttt{Batch}$
+    \Statex \(\triangleright\) \textit{Report failure if no useful execution was found.}
+    \If{\(\mathcal E_P\cup\mathcal E_D=\emptyset\)}
+        \State \Return \textsc{NoUsefulWork}
+    \EndIf
+    \Statex \(\triangleright\) \textit{Give spare tokens to accepted prefills in service order.}
+    \For{\(i\in\mathcal E_P\) in ascending \((\pi_i^E,i)\)}
+        \State \(s\gets\min\{b,q_i-x_i\}\), \(x_i\gets x_i+s\), \(b\gets b-s\)
+    \EndFor
+    \Statex \(\triangleright\) \textit{Check the complete plan and set the execution order.}
+    \State \Return \(\Call{FinishBatch}{\mathsf S_t,\mathbf x,\mathcal E_P,\mathcal E_D,\mathcal V}\)
 \EndProcedure
 \end{algorithmic}
 \end{algorithm}
 
-\begin{algorithm}[htpb]
-\caption{Lazy Eviction Decision Check}
-\label{alg:lazy_evict}
+\begin{algorithm}[htbp]
+\caption{Compute the execution and victim orders}
+\label{alg:fast_path_scores}
 \begin{algorithmic}[1]
-\Procedure{TryLazyEvict}{$\text{Deficit}, \text{NetValue}, \texttt{Preempts}, \texttt{SafeSet}$}
-    \State $\texttt{victims} \gets \emptyset$
-    \State $\text{FreedMem} \gets 0$
-    \State $\text{TotalPenalty} \gets 0$
-    
-    \For{$\langle j, r_j \rangle \in \texttt{Preempts}$}
-        \If{$j \in \texttt{SafeSet}$} \textbf{continue} \EndIf \Comment{Skip items already admitted in this loop}
-        \If{$j$ is already evicted} \textbf{continue} \EndIf
-        
-        \State $\texttt{victims}.\text{append}(j)$
-        \State $\text{FreedMem} \gets \text{FreedMem} + c_j^Z$
-        \State $\text{TotalPenalty} \gets \text{TotalPenalty} + \gamma_j$
-        
-        \If{$\text{FreedMem} \ge \text{Deficit}$} \textbf{break} \EndIf
+\Procedure{RankActions}{$\mathsf S_t,\boldsymbol\theta$}
+    \Statex \(\triangleright\) \textit{Combine the prices of constraints that depend on free blocks before decode.}
+    \State Use \(\mu_i=0\) for \(i\notin\mathcal Q_t\), for absent rows, or if \(h=0\).
+    \State \(p_H\gets\lambda_M+S_{\max}\lambda_D+\sum_{i\in\mathcal Q_t}\mu_i\)
+    \Statex \(\triangleright\) \textit{Score each legal victim using the blocks and resident place it would free.}
+    \For{\(i\in\mathcal Z_t\)}
+        \State \(s_i^Z\gets-\gamma_i+p_H c_i^Z+\lambda_N\)
     \EndFor
-    
-    \If{$\text{FreedMem} < \text{Deficit}$} 
-        \State \textbf{return} $\text{False}, \emptyset$ \Comment{Mathematically impossible to satisfy deficit}
-    \EndIf
-    
-    \If{$\text{NetValue} > \text{TotalPenalty}$}
-        \State \textbf{return} $\text{True}, \texttt{victims}$ \Comment{Profitable trade. Preempt!}
-    \Else
-        \State \textbf{return} $\text{False}, \emptyset$ \Comment{Trade is too expensive. Abandon full admission.}
-    \EndIf
+    \Statex \(\triangleright\) \textit{Score each eligible execution and find its best alternative.}
+    \For{\(i\in\mathcal P_t\cup\mathcal D_t\)}
+        \If{\(i\in\mathcal D_t\)}
+            \State \(\ell_i\gets0\), \(s_i^E\gets\alpha_i-\lambda_B-\lambda_M c_i^D-\lambda_D\)
+        \Else
+            \State \(\ell_i\gets q_i\) if \(\beta_i>\lambda_B\), and \(\ell_i\gets1\) otherwise
+            \State \(s_i^E\gets(\beta_i-\lambda_B)\ell_i-p_Ha_i^P-\lambda_N\mathbf1_{\{i\in\mathcal Q_t\}}-h\mu_i\)
+        \EndIf
+        \State \(s_i^0\gets\max\{0,s_i^Z\}\) if \(i\in\mathcal Z_t\), and \(s_i^0\gets0\) otherwise
+        \State \(\Delta_i\gets s_i^E-s_i^0\) \Comment{Gain over idle or preemption}
+    \EndFor
+    \Statex \(\triangleright\) \textit{Try higher scores first and use the supplied ranks to break ties.}
+    \State Sort \(\mathcal P_t\cup\mathcal D_t\) by ascending \((-\Delta_i,\pi_i^E,i)\) to obtain \(L_E\).
+    \State Sort \(\mathcal Z_t\) by ascending \((-s_i^Z,\pi_i^Z,i)\) to obtain \(L_Z\).
+    \State \Return \((L_E,L_Z,\boldsymbol\ell)\)
 \EndProcedure
 \end{algorithmic}
 \end{algorithm}
 
-\paragraph{Resilience to Stale Prices (Self-Healing Dynamics)}
-By structurally decoupling admissions from preemptions and relying on lazy extraction, the fast path is transformed into a \textbf{self-healing primal heuristic}. It effectively shifts the system from a ``fragile dictator'' model to a ``soft steering'' model. 
+The preferred prefill length \(\ell_i\) maximizes the price-adjusted score before considering the remaining token budget. Both orders include candidates with nonpositive scores. Some may be needed for progress or to free a resident place.
 
-If the asynchronous slow path lags and publishes a severely stale shadow price vector $\boldsymbol{\lambda}^*$, the system no longer crashes or freezes. For instance, \textit{Liveness Deadlocks} (where the engine freezes because a stale $\lambda_M^*$ is too low to trigger preemption despite $100\%$ memory saturation) are mathematically eradicated. Because Lazy Preemption directly evaluates the primal inequality $(\text{Utility}_{\text{in}} - \text{ShadowCost} > \text{Penalty}_{\text{out}})$, the natural growth of an aging request's utility weight (e.g., its lagging TTFT deadline) will eventually overpower the primal penalty of the running sequences. The fast path organically forces an eviction and breaks the deadlock, safely sustaining continuous iteration flow entirely independently of the stale dual prices.
+\begin{algorithm}[htbp]
+\caption{Try one execution and find the victims it needs}
+\label{alg:fast_path_trial}
+\begin{algorithmic}[1]
+\Procedure{TryAction}{$\mathsf S_t,i,\ell_i,L_Z,\mathcal E_P,\mathcal E_D,\mathcal V,b,H,N,m,A$}
+    \Statex \(\triangleright\) \textit{Add one decode or one prefill chunk to the trial totals.}
+    \If{\(i\in\mathcal D_t\)}
+        \State \((x,y)\gets(0,1)\), \((H_0,N_0,m',A')\gets(H,N,m+c_i^D,A)\)
+    \Else
+        \State \((x,y)\gets(\min\{\ell_i,b\},0)\), \(w\gets\mathbf1_{\{i\in\mathcal Q_t\}}\)
+        \State \((H_0,N_0,m',A')\gets(H-a_i^P,N+w,m,\max\{A,w\})\)
+    \EndIf
+    \Statex \(\triangleright\) \textit{Find the extra blocks and resident places the trial needs.}
+    \State \(D\gets\mathbf1_{\{|\mathcal E_D|+y>0\}}\) \Comment{Any decode needs a free block to start}
+    \State \(d_M\gets\max\{0,\max\{m',hA',D\}-H_0\}\), \(d_N\gets\max\{0,N_0-N_{\max}\}\)
+    \Statex \(\triangleright\) \textit{Take victims in order until both shortages are covered.}
+    \State \(W\gets\emptyset\), \(R\gets0\)
+    \For{\(j\) in \(L_Z\)}
+        \If{\(R\ge d_M\) and \(|W|\ge d_N\)}
+            \State \textbf{break}
+        \EndIf
+        \If{\(j\notin\{i\}\cup\mathcal E_P\cup\mathcal E_D\cup\mathcal V\)} \Comment{Protect executions and count each victim once}
+            \State \(W\gets W\cup\{j\}\), \(R\gets R+c_j^Z\)
+        \EndIf
+    \EndFor
+    \If{\(R<d_M\) or \(|W|<d_N\)} \Comment{The eligible victims cannot cover both deficits}
+        \State \Return \textsc{Reject}
+    \EndIf
+    \Statex \(\triangleright\) \textit{Once there is useful work, require the new reward to cover the victim penalties.}
+    \If{\(\mathcal E_P\cup\mathcal E_D\ne\emptyset\) and \(W\ne\emptyset\)}
+        \State \(c\gets\sum_{j\in W}\gamma_j\), \(u\gets\beta_i x+\alpha_i y\)
+        \State \(\tau(v)\gets\epsilon_{\mathrm{abs}}+\epsilon_{\mathrm{rel}}\max\{|v|,|c|\}\)
+        \If{\(u-c\le\tau(u)\) and \(y=0\) and \(x<\min\{q_i,b\}\)}
+            \State \(x\gets\min\{q_i,b\}\), \(u\gets\beta_i x\) \Comment{A longer chunk needs the same victims}
+        \EndIf
+        \If{\(u-c\le\tau(u)\)}
+            \State \Return \textsc{Reject}
+        \EndIf
+    \EndIf
+    \State \Return \((x,y,W,H_0+R,N_0-|W|,m',A')\) \Comment{Return the action and repaired totals}
+\EndProcedure
+\end{algorithmic}
+\end{algorithm}
 
+The trial takes the first victim prefix that covers both deficits. A victim releasing zero blocks can satisfy the resident deficit. The first legal useful trial may lose utility because progress is required. A later trial with no new victims earns nonnegative utility by the weight assumptions. A later trial with new victims must earn more than their penalties by the PH1 objective tolerance. A rejected trial leaves the accepted plan intact.
 
-\subsubsection{Mathematical Reduction to Native vLLM}
+\begin{algorithm}[htbp]
+\caption{Check the complete batch and set execution order}
+\label{alg:fast_path_finish}
+\begin{algorithmic}[1]
+\Procedure{FinishBatch}{$\mathsf S_t,\mathbf x,\mathcal E_P,\mathcal E_D,\mathcal V$}
+    \Statex \(\triangleright\) \textit{Recompute totals from the accepted actions.}
+    \State \(B_f\gets\sum_{i\in U_t}x_i+|\mathcal E_D|\), \(E_f\gets|\mathcal E_P|+|\mathcal E_D|\)
+    \State \(H_f\gets F+\sum_{j\in\mathcal V}c_j^Z-\sum_{i\in\mathcal E_P}a_i^P\)
+    \State \(N_f\gets|\mathcal R_t|-|\mathcal V|+|\mathcal E_P\cap\mathcal Q_t|\)
+    \State \(m_f\gets\sum_{i\in\mathcal E_D}c_i^D\), \(A_f\gets\mathbf1_{\{\mathcal E_P\cap\mathcal Q_t\ne\emptyset\}}\)
+    \Statex \(\triangleright\) \textit{Check useful progress, resource limits, and block availability.}
+    \If{\(B_f>B_{\max}\) or \(E_f\notin[1,S_{\max}]\) or \(N_f>N_{\max}\)}
+        \State \Return \textsc{PlanFailure}
+    \EndIf
+    \If{\(H_f<\max\{m_f,hA_f,\mathbf1_{\{\mathcal E_D\ne\emptyset\}}\}\)}
+        \State \Return \textsc{PlanFailure}
+    \EndIf
+    \Statex \(\triangleright\) \textit{Check eligibility, one action per request, and valid prefill lengths.}
+    \If{\(\mathcal E_P\not\subseteq\mathcal P_t\) or \(\mathcal E_D\not\subseteq\mathcal D_t\) or \(\mathcal V\not\subseteq\mathcal Z_t\)}
+        \State \Return \textsc{PlanFailure}
+    \EndIf
+    \If{any two of \(\mathcal E_P,\mathcal E_D,\mathcal V\) intersect}
+        \State \Return \textsc{PlanFailure}
+    \EndIf
+    \If{any \(i\in\mathcal E_P\) has \(x_i\notin\{1,\ldots,q_i\}\), or any \(i\notin\mathcal E_P\) has \(x_i\ne0\)}
+        \State \Return \textsc{PlanFailure}
+    \EndIf
+    \Statex \(\triangleright\) \textit{Free blocks first. Run prefills, then zero-block decodes, then one-block decodes.}
+    \State Sort victims by \((\pi_i^Z,i)\), prefills by \((\pi_i^E,i)\), and decodes by \((c_i^D,\pi_i^E,i)\).
+    \State \Return the ordered victims, prefills with their lengths, and decodes, in that order
+\EndProcedure
+\end{algorithmic}
+\end{algorithm}
+
+\paragraph{Guarantees and limits.}
+Under the assumptions of Section~\ref{subsec:lp_relaxation}, the PH1 legality and useful-progress arguments apply. Each accepted trial fits all integer constraints and protects earlier executions. Extending an accepted prefill changes only token use. If any useful plan exists, keep one of its executions and drop the others. Its victims still suffice for that single execution, and any positive token-feasible chunk incurs the same fixed admission charge. Before the first acceptance, the algorithm can try every eligible execution with every other legal victim. It therefore finds a useful plan whenever one exists. This argument holds for stale prices because they affect the search order and preferred chunk length, while the checks use the current snapshot.
+
+Stopping at the first feasible prefix can still evict many residents. For a ten-block deficit, ten one-block victims can precede one ten-block victim in the order. Likewise, an optimal price vector can produce poor integer utility. In the two-request example of Section~\ref{subsec:lp_relaxation}, a memory price of \(1/m\) with all other prices zero attains the LP bound. The execution gains are \(1/m\) and zero, so the fast path admits the small request first and earns \(2/m\) against integer optimum \(1\). If the slow-path bound \(G(\boldsymbol\theta)\) is evaluated on the current snapshot, \(G(\boldsymbol\theta)-f(p)\) bounds the utility loss of the validated plan \(p\). Per-step feasibility alone gives no guarantee of eventual completion or freedom from repeated eviction.
+
+With \(u=|U_t|\), \(n\) execution candidates and \(r\) legal victims, sorting and scanning the lists costs \(O(u+n\log(n+1)+r\log(r+1)+nr)\) with incremental resource totals. The victim scan can also use prefix sums in the same order. A tree storing available victim counts, block releases, and penalties can locate the first sufficient prefix in \(O(\log(r+2))\) operations because both coverage totals are nondecreasing. Temporarily exclude the current candidate and restore it after a failed trial. Permanently remove accepted executions and victims. Enumerate a prefix only on acceptance, so each accepted victim is enumerated once. In exact arithmetic this gives the same trials and decisions in \(O(u+n\log(n+1)+(n+r)\log(r+2))\) operations overall. A numerical implementation must preserve the penalty comparison at the tolerance boundary. Wall-clock cost requires measurement.
+
+\subsubsection{Comparison with native vLLM}
 \label{subsubsec:reduction_to_vllm}
 
-This unified primal-dual architecture formally proves that the heuristic native vLLM scheduler is mathematically a degenerate corner case of our proposed framework. 
-
-Let $t_i^{\text{arrive}}$ be the original arrival timestamp of a request. Native vLLM logic is perfectly synthesized by instantiating the utility weights as follows: $\alpha_i(t) \to \infty$ (representing absolute decode dominance over prefill), $\beta_i(t) = 1 + c \cdot (t - t_i^{\text{arrive}})$ (First-Come-First-Served tie-breaking for new requests), and $\gamma_i(t) = 10^9 \cdot (t - t_i^{\text{arrive}})$ (a massive Last-In-First-Out preemption penalty).
-
-Because the scale of $\alpha$ and $\gamma$ vastly dominate any feasible shadow price $\boldsymbol{\lambda}^*$, the slow path becomes functionally irrelevant—the magnitude of the physical resource penalties is mathematically dwarfed by the utility weights. If one executes Algorithm~\ref{alg:fast_path_main} with these specific degenerate weights, the $\mathcal{O}(N \log N)$ sort strictly separates the queues: all Decode actions cluster at the absolute top of the list, followed directly by the oldest valid Prefill actions. The Preempt state is entirely avoided unless mathematically forced by an imminent Out-Of-Memory error (where $\lambda_M^* \to \infty$). Thus, the exact operational execution of `vllm.core.scheduler` is rigorously reproduced by this generalized greedy Lagrangian heuristic.
+The coefficients can favor decode, older admissions, or particular victims. To establish agreement with a reference scheduler, one would also have to match its eligibility rules, queue order, chunk choices, victim selection, and stopping rules on a stated set of snapshots. The one-step feasibility result above establishes only the allocation and progress properties of this model.
 
 \section{Future Work: Predictive Formulations and Generalizations}
 \label{sec:future_work}
@@ -1268,6 +1054,7 @@ By incorporating these probabilistic bounds, the slow-path planner calculates st
 
 \clearpage
 
+\appendix
 \paragraph{Old LP formulation}
 \begin{subequations}
 \label{eq:myopic_ilp_old}
@@ -1334,6 +1121,185 @@ By incorporating these probabilistic bounds, the slow-path planner calculates st
 \end{align}
 \end{subequations}
 
+\subsection{Primal Heuristic 2: MDKP Approximation via Decoupled Sorting}
+\label{subsec:primal_greedy}
+
+While solving the Myopic ILP (Equation~\ref{eq:myopic_ilp}) via exact Mixed-Integer Linear Programming (MILP) guarantees mathematical optimality, it incurs unacceptable latency overheads for continuous batching fast-paths. 
+Furthermore, while decoupling the system via Lagrangian relaxation provides strong theoretical guarantees (as will be explored in the next section), relying solely on primal logic avoids the architectural complexity of asynchronous dual variables.
+To solve the ILP tractably within a microsecond budget without dependence on dual variables, we introduce a robust, two-phase pure primal greedy heuristic. 
+
+This heuristic translates the NP-hard Multi-Dimensional Knapsack Problem (MDKP) into a fast $\mathcal{O}(N \log N)$ sorting and extraction loop, utilizing strict decoupling and dynamic boundary checking to prevent priority inversion, liveness deadlocks, and mass preemption.
+
+\begin{algorithm}[t]
+\caption{Primal Phase 1: Valuation \& Decoupled Sorting (No Shadow Prices)}
+\label{alg:primal_phase1}
+\begin{algorithmic}[1]
+\Procedure{RankCandidatesPrimal}{$U_t, B_{\max}, S_{\max}, M_{\text{total}}, C_{\max}$}
+    \State $\texttt{AdmissionsList} \gets \emptyset$
+    \State $\texttt{PreemptsList} \gets \emptyset$
+    
+    \For{$i \in U_t$}
+        \State \Comment{1. Evaluate Capacity Producers (Preemption Candidates)}
+        \If{$i\in\mathcal{Z}_t$ \textbf{and} $c_i^Z>0$}
+            \State $r_i \gets \gamma_i / \max(1, c_i^Z)$ \Comment{Penalty per physical block freed}
+            \State $\texttt{PreemptsList}.\text{append}(\langle i, r_i \rangle)$
+        \EndIf
+        
+        \State \Comment{2. Evaluate Capacity Consumers (Admission Candidates)}
+        \If{$i\in\mathcal{D}_t$}
+            \State \Comment{Decode Candidate}
+            \State $F_i \gets (1 / B_{\max}) + (1 / S_{\max}) + (c_i^D / M_{\text{total}})$
+            \State $\rho_i \gets \alpha_i / \max(\epsilon, F_i)$ \Comment{Primal Value Density}
+            \State $\texttt{AdmissionsList}.\text{append}(\langle i, \text{Decode}, \rho_i, \text{chunk}=1 \rangle)$
+            
+        \ElsIf{$i\in\mathcal{P}_t$}
+            \State \Comment{Prefill Candidate}
+            \State $\hat{x}_i \gets q_i$ \Comment{Evaluate based on ideal chunk}
+            \State \(F_i \gets (\hat{x}_i / B_{\max}) + (1 / S_{\max}) + (a_i^P / M_{\text{total}})\)
+            \State $\rho_i \gets (\beta_i \cdot \hat{x}_i) / \max(\epsilon, F_i)$
+            \State $\texttt{AdmissionsList}.\text{append}(\langle i, \text{Prefill}, \rho_i, \text{chunk}=\hat{x}_i \rangle)$
+        \EndIf
+    \EndFor
+    
+    \State \Comment{3. Sort completely independently to prevent Priority Inversion}
+    \State $\texttt{AdmissionsList}.\text{sort(key}=\rho, \text{descending=True)}$ \Comment{Highest value density first}
+    \State $\texttt{PreemptsList}.\text{sort(key}=r, \text{descending=False)}$ \Comment{Cheapest penalty ratio first}
+    
+    \State \textbf{return} $\texttt{AdmissionsList}, \texttt{PreemptsList}$
+\EndProcedure
+\end{algorithmic}
+\end{algorithm}
+
+\paragraph{Phase 1: Valuation and Decoupled Sorting (Dimensionality Reduction)}
+The fundamental flaw in naive greedy extraction is mixing capacity consumers (Admissions) with capacity producers (Preemptions) into a single queue. This triggers structural \textit{Priority Inversion}, where high-value, memory-heavy requests are blindly rejected before the scheduler evaluates preemptions that could have freed the necessary space. 
+
+To resolve this, Algorithm~\ref{alg:primal_phase1} strictly decouples the sets. For the admissions list, we compress the orthogonal global capacity constraints into a scalar \textbf{Primal Capacity Footprint} ($F_i$). By normalizing the requested resources against the absolute physical hardware limits ($B_{\max}$, $S_{\max}$, and total memory $M_{\text{total}}$), we parameter-free dimensionality reduction:
+\begin{equation}
+    F_i = \left( \frac{\hat{x}_i}{B_{\max}} \right) + \left( \frac{1}{S_{\max}} \right) + \left( \frac{\Delta M_i}{M_{\text{total}}} \right)
+\end{equation}
+Admissions are sorted in descending order of their \textbf{Primal Value Density} ($\rho_i = \text{Utility}_i / \max(\epsilon, F_i)$), resolving absolute score bias. Conversely, running sequences acting as potential preemption victims are evaluated purely as capacity producers and sorted in ascending order of their \textbf{Penalty Ratio} ($r_i = \gamma_i / c_i^Z$), representing the cheapest penalty incurred per physical KV block recovered.
+
+\begin{algorithm}[t]
+\caption{Primal Subroutine: Lazy Eviction Decision Check}
+\label{alg:primal_lazy_evict}
+\begin{algorithmic}[1]
+\Procedure{TryLazyEvictPrimal}{$\text{Deficit}, \text{NetUtil}, \texttt{PreemptsList}, \texttt{SafeSet}, \texttt{EvictedSet}$}
+    \State $\texttt{victims} \gets \emptyset$
+    \State $\text{FreedMem} \gets 0$
+    \State $\text{TotalPenalty} \gets 0$
+    
+    \For{$\langle j, r_j \rangle \in \texttt{PreemptsList}$}
+        \If{$j \in \texttt{SafeSet}$ \textbf{or} $j \in \texttt{EvictedSet}$} 
+            \State \textbf{continue} 
+        \EndIf
+        
+        \State $\texttt{victims}.\text{append}(j)$
+        \State $\text{FreedMem} \gets \text{FreedMem} + c_j^Z$
+        \State $\text{TotalPenalty} \gets \text{TotalPenalty} + \gamma_j$
+        
+        \If{$\text{FreedMem} \ge \text{Deficit}$} 
+            \State \textbf{break} \Comment{Mathematically satisfied the exact deficit}
+        \EndIf
+    \EndFor
+    
+    \If{$\text{FreedMem} < \text{Deficit}$} 
+        \State \textbf{return} $\text{False}, \emptyset$ \Comment{Impossible to find enough memory}
+    \EndIf
+    
+    \State \Comment{Verify the mathematical objective strictly increases}
+    \If{$\text{NetUtil} > \text{TotalPenalty}$}
+        \State \textbf{return} $\text{True}, \texttt{victims}$ \Comment{Profitable trade. Preempt!}
+    \Else
+        \State \textbf{return} $\text{False}, \emptyset$ \Comment{Trade lowers overall objective score. Abandon.}
+    \EndIf
+\EndProcedure
+\end{algorithmic}
+\end{algorithm}
+
+\begin{algorithm}[htpb]
+\caption{Primal Phase 2: Lazy Packing \& Fluid Extraction}
+\label{alg:primal_phase2}
+\begin{algorithmic}[1]
+\Procedure{ExtractPrimalSchedule}{$\texttt{Admissions}, \texttt{Preempts}, B_{\max}, S_{\max}, M_{\mathrm{avail}}$}
+    \State $\texttt{Batch} \gets \emptyset$
+    \State $\texttt{SafeSet} \gets \emptyset$ 
+    \State $\texttt{EvictedSet} \gets \emptyset$
+    
+    \State $B_{\text{rem}} \gets B_{\max}$
+    \State $S_{\text{rem}} \gets S_{\max}$
+    \State $M_{\text{rem}} \gets M_{\mathrm{avail}}$
+    
+    \For{$\langle i, \text{State}, \rho_i, \hat{x}_i \rangle \in \texttt{Admissions}$}
+        \If{$S_{\text{rem}} < 1$} \textbf{break} \EndIf \Comment{Strict concurrency check}
+        \If{$i \in \texttt{EvictedSet}$} \textbf{continue} \EndIf
+        
+        \State \Comment{1. Cap requested tokens by purely available Bandwidth}
+        \State $x_i^* \gets \min(\hat{x}_i, B_{\text{rem}})$
+        \If{$x_i^* == 0$} \textbf{continue} \EndIf
+        
+        \State \Comment{2. Check Memory Bottleneck \& trigger Primal Lazy Preemption if required}
+        \State \(M_{\text{req}} \gets\) (\(c_i^D\) \textbf{if} \(\text{State} == \text{Decode}\) \textbf{else} \(a_i^P\))
+        \State $\text{Deficit} \gets M_{\text{req}} - M_{\text{rem}}$
+        
+        \If{$\text{Deficit} > 0$}
+            \State $\text{NetUtil}_i \gets$ ($\alpha_i$ \textbf{if} $\text{State} == \text{Decode}$ \textbf{else} $\beta_i \cdot x_i^*$)
+            
+            \State $\texttt{success}, \texttt{victims} \gets \text{TryLazyEvictPrimal}(\text{Deficit}, \text{NetUtil}_i, \texttt{Preempts}, \texttt{SafeSet}, \texttt{EvictedSet})$ 
+            \If{\texttt{success}}
+                \For{$v \in \texttt{victims}$}
+                    \State $\texttt{EvictedSet}.\text{add}(v)$
+                    \State $\texttt{Batch}.\text{append}(\langle v, \text{Preempt}, z_v=1 \rangle)$
+                    \State $M_{\text{rem}} \gets M_{\text{rem}} + c_v^Z$ \Comment{Reclaim memory dynamically}
+                \EndFor
+            \EndIf
+        \EndIf
+        
+        \State \Comment{3. Fluid Chunking: Take whatever memory we have}
+        \If{$\text{State} == \text{Decode}$}
+            \State $x_i \gets 1$ \textbf{if} $M_{\text{rem}} \ge c_i^D$ \textbf{else} $0$
+            \State $y_i \gets x_i$
+        \Else
+            \State \(x_i \gets x_i^*\) \textbf{if} \(M_{\text{rem}} \ge a_i^P\) \textbf{else} \(0\) \Comment{Fixed-charge prefill admission}
+            \State $y_i \gets 0$
+        \EndIf
+        
+        \State \Comment{4. Admission Commitment}
+        \If{$x_i > 0$ \textbf{or} $y_i > 0$}
+            \State $\texttt{Batch}.\text{append}(\langle i, \text{State}, x_i, y_i \rangle)$
+            \State $\texttt{SafeSet}.\text{add}(i)$
+            \State $B_{\text{rem}} \gets B_{\text{rem}} - (x_i \textbf{ if } \text{State} == \text{Prefill} \textbf{ else } y_i)$
+            \State $S_{\text{rem}} \gets S_{\text{rem}} - 1$
+            \State \(M_{\text{rem}} \gets M_{\text{rem}} - (a_i^P \textbf{ if } \text{State} == \text{Prefill} \textbf{ else } c_i^D)\)
+        \EndIf
+    \EndFor
+    
+    \State \textbf{return} $\texttt{Batch}$
+\EndProcedure
+\end{algorithmic}
+\end{algorithm}
+
+
+\paragraph{Phase 2: Lazy Packing and Fluid Extraction}
+With the lists independently sorted, Phase 2 (Algorithm~\ref{alg:primal_phase2}) greedily packs the GPU matrix, employing three critical primal-safeguard mechanisms to emulate exact ILP behavior:
+
+\begin{itemize}
+    \item \textbf{Lazy, Deficit-Bounded Preemption:} The algorithm fundamentally treats preemption strictly as an on-demand recourse rather than a proactive measure, eradicating catastrophic \textit{mass preemption}. If an admission candidate encounters a memory deficit, the scheduler executes Algorithm~\ref{alg:primal_lazy_evict} to evaluate a pure primal trade. It calculates whether the raw utility gained ($\text{NetUtil}_i$) strictly exceeds the combined preemption penalties ($\sum \gamma_j$) of the required victims. If the mathematical objective monotonically increases, the eviction is approved; furthermore, the eviction ceases the exact microsecond the physical deficit is satisfied.
+    \item \textbf{State Locking (Deadlock Prevention):} To prevent \textit{Liveness Deadlocks}---where the scheduler continually swaps the same two requests in and out on the same tick---the algorithm maintains a \texttt{SafeSet} and an \texttt{EvictedSet}. Once a sequence is admitted or evicted within a given step, its state is locked, mathematically preventing subsequent admission candidates from cannibalizing earlier, higher-density decisions.
+    \item \textbf{Token-Budget Fluid Chunking with Fixed-Charge Admission:}
+    A prefill chunk may be shortened to fit the remaining token budget, but shortening it does not reduce the Sarathi block manager's fixed admission-memory requirement. The scheduler therefore first checks whether the complete charge \(a_i^P\) fits. If it does, the selected chunk is
+    \[
+    x_i
+    =
+    \min
+    \left(
+        q_i,
+        B_{\mathrm{remaining}}
+    \right).
+    \]
+    If \(a_i^P\) does not fit, the prefill action is rejected unless sufficient memory is first recovered through legal preemption.
+\end{itemize}
+
+
 \clearpage
 \bibliographystyle{unsrtnat}
 \bibliography{references}
@@ -1341,5 +1307,136 @@ By incorporating these probabilistic bounds, the slow-path planner calculates st
 % \clearpage
 % \appendix
 % \input{old_fast_path.tex}
+
+\clearpage
+\section{Notation for the Lagrangian Dual}
+\label{app:dual_notation}
+
+The table covers the dual formulation, the slow path, and the fast path in
+Section~\ref{sec:hierarchical_scheduling}. It includes inputs from the primal
+ILP in Section~\ref{subsec:myopic_ilp} and the numerical tolerances from
+Primal Heuristic~1 (PH1) in Section~\ref{subsec:lp_relaxation}.
+
+\begin{longtable}{@{}p{0.26\linewidth}p{\dimexpr0.74\linewidth-2\tabcolsep\relax}@{}}
+\textbf{Symbol} & \textbf{Meaning} \\
+\hline
+\endfirsthead
+\textbf{Symbol} & \textbf{Meaning (continued)} \\
+\hline
+\endhead
+
+\multicolumn{2}{@{}l}{\textbf{Snapshot, requests, and primal actions}} \\*
+\(t\) & Current scheduler step. \\
+\(\mathsf S_t\) & Validated snapshot for step \(t\). It supplies the requests, budgets, rewards, block charges, ranks, and numerical tolerances for the fast path. \\
+\(i,j\) & Request identifiers. In a trial, \(i\) is the execution candidate and \(j\) ranges over possible victims. \\
+\(U_t\) & All unfinished requests. \\
+\(\mathcal R_t\) & Resident requests with allocated KV-cache blocks. \\
+\(\mathcal Q_t\) & Arrived waiting requests without allocated blocks, including preempted requests waiting to recompute. \\
+\(\mathcal P_t,\mathcal D_t,\mathcal Z_t\) & Requests eligible to prefill, decode, and be preempted, respectively. \\
+\(P_i^{\mathrm{rem}}\) & Remaining prefill tokens for request \(i\), including context to recompute. \\
+\(C_{\max}\) & Global limit on prefill chunk length. \\
+\(q_i\) & Prefill chunk limit for request \(i\), equal to \(\min\{P_i^{\mathrm{rem}},C_{\max}\}\). \\
+\(B_{\max}\) & Token budget for the step. A prefill uses one unit per token and a decode uses one unit. \\
+\(S_{\max},N_{\max}\) & Limits on the numbers of executing and resident requests, respectively. Retained residents count even if they idle. \\
+\(F\) & Free KV-cache blocks before any action in the step. \\
+\(h\) & Admission watermark in blocks. A batch that admits a waiting request must have at least \(h\) blocks free before decode. \\
+\(a_i^P\) & Blocks allocated by any positive prefill chunk for request \(i\). The charge is fixed and is zero for a resident prefill. \\
+\(c_i^D\) & Blocks allocated by one decode of request \(i\), either zero or one. Both types of decode require a free block before starting. \\
+\(c_i^Z\) & Blocks released by preempting request \(i\). The preemption also frees one resident place. \\
+\(\alpha_i,\beta_i,\gamma_i\) & Reward per decode, reward per prefill token, and penalty per preemption, respectively. \\
+\(\pi_i^E,\pi_i^Z\) & Service rank and victim rank. Smaller ranks come first on a score tie. The request identifier breaks any remaining tie. \\
+\(x_i\) & Number of prefill tokens chosen for request \(i\), with zero for a request that does not prefill. \\
+\(y_i,I_i^P,z_i\) & Indicators that request \(i\) decodes, runs a positive prefill chunk, or is preempted, respectively. \\
+\(a,a_i,\mathcal A_i\) & A local action, the action chosen for request \(i\), and the set of locally eligible integer actions for \(i\), respectively. Idle is always in \(\mathcal A_i\). \\
+\(w_i\) & Waiting indicator, \(\mathbf1\{i\in\mathcal Q_t\}\). A prefill for a waiting request is an admission. \\
+\(p,f(p)\) & An action plan and its one-step utility. The utility is the total decode and prefill reward minus preemption penalties, as in Equation~\ref{eq:myopic_ilp_obj}. \\
+\(E\) & Number of executing requests, \(\sum_{i\in U_t}(I_i^P+y_i)\). \\
+\(N\) & Resident count after preemptions and admissions, \(\lvert\mathcal R_t\rvert-\sum_{i\in\mathcal R_t}z_i+\sum_{i\in\mathcal Q_t}I_i^P\). \\
+\(H\) & Free blocks after preemptions and prefills, before decode. It equals \(F+\sum_{i\in\mathcal R_t}c_i^Zz_i-\sum_{i\in U_t}a_i^PI_i^P\). \\
+
+\multicolumn{2}{@{}l}{\textbf{Dual prices, scores, and bounds}} \\*
+\(\lambda_B\) & Token-budget price. Its slack is \(B_{\max}-\sum_i(x_i+y_i)\). \\
+\(\lambda_S\) & Execution-limit price. Its slack is \(S_{\max}-E\). \\
+\(\lambda_M\) & Final-memory price. Its slack is \(H-\sum_i c_i^Dy_i\). \\
+\(\lambda_D\) & Decode-start price. Its slack is \(S_{\max}H-\sum_i y_i\). \\
+\(\lambda_N\) & Resident-limit price. Its slack is \(N_{\max}-N\). \\
+\(\lambda_P\) & Useful-progress price. Its slack is \(E-1\). \\
+\(\mu_i\) & Price of waiting request \(i\)'s admission watermark row, with slack \(H-hI_i^P\). It is zero for an absent row, outside \(\mathcal Q_t\), or when \(h=0\). \\
+\(\boldsymbol\lambda\) & Full vector of nonnegative prices, including the \(\mu_i\). \\
+\(\boldsymbol\theta\) & Reduced price vector used by the slow and fast paths. It contains \(\lambda_B,\lambda_M,\lambda_D,\lambda_N\) and the \(\mu_i\). \\
+\(p_H\) & Combined price of one free block before decode, \(\lambda_M+S_{\max}\lambda_D+\sum_{i\in\mathcal Q_t}\mu_i\). \\
+\(\mathcal L(p,\boldsymbol\lambda)\) & Lagrangian value. It is \(f(p)\) plus the sum of the price times the slack for each shared constraint. \\
+\(L_i(a,\boldsymbol\lambda)\) & Request \(i\)'s score for taking action \(a\) at the full prices, as given in Equation~\ref{eq:exact_lagrangian_score}. \\
+\(L_i^0(a,\boldsymbol\theta)\) & Local score with \(\lambda_S=\lambda_P=0\). \\
+\(C(\boldsymbol\lambda)\) & Action-independent part of the full Lagrangian. It equals \(\lambda_B B_{\max}+\lambda_S S_{\max}+p_HF+\lambda_N(N_{\max}-\lvert\mathcal R_t\rvert)-\lambda_P\). \\
+\(C_0(\boldsymbol\theta)\) & Action-independent part with \(\lambda_S=\lambda_P=0\). It equals \(\lambda_B B_{\max}+p_HF+\lambda_N(N_{\max}-\lvert\mathcal R_t\rvert)\). \\
+\(g(\boldsymbol\lambda)\) & Full dual bound. It adds \(C(\boldsymbol\lambda)\) to the sum of the best local scores under \(\boldsymbol\lambda\). \\
+\(G(\boldsymbol\theta)\) & Reduced dual bound. It adds \(C_0(\boldsymbol\theta)\) to the largest total local score subject to \(1\le E\le S_{\max}\). \\
+\(\Delta_i\) & Best execution score for request \(i\) minus its best score from idle or eligible preemption, using \(L_i^0\). \\
+\(g(\boldsymbol\lambda)-f(p)\), \(G(\boldsymbol\theta)-f(p)\) & Bounds on the utility lost by a feasible integer plan \(p\) relative to the integer optimum. The bound and plan use the same snapshot. \\
+
+\multicolumn{2}{@{}l}{\textbf{Slow-path updates and stopping}} \\*
+\(\hat p\) & Action vector that attains the maximum in the evaluation of \(G\) at the current prices. It can violate a priced constraint. \\
+\(\hat x_i,\hat y_i,\hat I_i^P,\hat H,\hat N\) & Corresponding quantities evaluated at \(\hat p\). \\
+\(r(\hat p)\) & Vector of residuals, each equal to the negative of the priced row's slack at \(\hat p\). \\
+\(r_B\) & Token residual, \(\sum_i(\hat x_i+\hat y_i)-B_{\max}\). \\
+\(r_M\) & Final-memory residual, \(\sum_i c_i^D\hat y_i-\hat H\). \\
+\(r_D\) & Decode-start residual, \(\sum_i\hat y_i-S_{\max}\hat H\). \\
+\(r_N\) & Resident-count residual, \(\hat N-N_{\max}\). \\
+\(r_{\mu_i}\) & Watermark residual, \(h\hat I_i^P-\hat H\) for \(i\in\mathcal Q_t\). These entries are omitted when \(h=0\). \\
+\(k,K\) & Iteration index and maximum number of price evaluations, with \(k=0,\ldots,K-1\) and \(K\ge1\). \\
+\(\boldsymbol\theta^{(0)},\boldsymbol\theta^{(k)},\) \(\boldsymbol\theta^{(k+1)}\) & Initial prices, prices at iteration \(k\), and prices after its update, respectively. \\
+\(\eta_k\) & Positive step size for the update at iteration \(k\). \\
+\([\,\cdot\,]_+\) & Projection that replaces each coordinate by its maximum with zero. \\
+\(v\) in the gap test & Utility of a validated integer plan for the current snapshot. \\
+\(\varepsilon\) & Allowed utility loss in the slow-path gap test. The test succeeds if the best evaluated bound is at most \(v+\varepsilon\). \\
+
+\multicolumn{2}{@{}l}{\textbf{Fast-path ranking and recovery}} \\*
+\(s_i^Z\) & Preemption score for \(i\in\mathcal Z_t\), equal to \(-\gamma_i+p_Hc_i^Z+\lambda_N\). \\
+\(s_i^E\) & Best eligible execution score. For decode it is \(\alpha_i-\lambda_B-\lambda_Mc_i^D-\lambda_D\). For prefill it is \((\beta_i-\lambda_B)\ell_i-p_Ha_i^P-\lambda_Nw_i-h\mu_i\). \\
+\(s_i^0\) & Best score from idle or preemption. It equals \(\max\{0,s_i^Z\}\) when preemption is eligible and zero otherwise. This gives \(\Delta_i=s_i^E-s_i^0\). \\
+\(\ell_i,\boldsymbol\ell\) & Preferred chunk length for request \(i\) and the vector of lengths. For prefill, \(\ell_i=q_i\) when \(\beta_i>\lambda_B\) and \(\ell_i=1\) otherwise. For decode, \(\ell_i=0\). \\
+\(L_E,L_Z\) & Execution and victim lists, sorted by ascending keys \((-\Delta_i,\pi_i^E,i)\) and \((-s_i^Z,\pi_i^Z,i)\), respectively. \\
+\(\mathcal E_P,\mathcal E_D,\mathcal V\) & Sets of accepted prefill requests, decode requests, and victims, respectively. \\
+\(\mathbf x\) & Vector of accepted prefill lengths \(x_i\), with zero outside \(\mathcal E_P\). \\
+\(b\) & Tokens remaining in the accepted partial batch. Initially \(B_{\max}\). \\
+\(H,N\) in recovery & Running free-block and resident counts for the accepted partial batch. Initially \(F\) and \(\lvert\mathcal R_t\rvert\). \\
+\(m\) in recovery & Total additional blocks needed by accepted decodes. Initially zero. \\
+\(A\) & Indicator that the accepted partial batch admits a waiting request. Initially zero. \\
+\(T_i\) & Result of trying request \(i\). It is either \textsc{Reject} or the tuple \((x,y,W,H',N',m',A')\). \\
+\(x,y\) in a trial & Prefill length and decode indicator. A decode has \((x,y)=(0,1)\). A prefill has \(y=0\) and a positive length within the remaining token budget. \\
+\(w\) & Waiting indicator for the trial prefill candidate, \(\mathbf1_{\{i\in\mathcal Q_t\}}\). \\
+\(H_0,N_0\) & Trial free blocks before decode and resident count after adding the candidate, before adding new victims. \\
+\(m',A'\) & Decode block demand and waiting admission indicator after adding the candidate. These totals do not depend on its new victims. \\
+\(D\) & Indicator that the trial contains any decode, \(\mathbf1_{\{\lvert\mathcal E_D\rvert+y>0\}}\). \\
+\(d_M,d_N\) & Additional blocks and resident places needed by the trial. They equal \(\max\{0,\max\{m',hA',D\}-H_0\}\) and \(\max\{0,N_0-N_{\max}\}\), respectively. \\
+\(W\) & New victims for the trial. They form the first eligible prefix that covers both deficits. \\
+\(R\) & Blocks released by \(W\), equal to \(\sum_{j\in W}c_j^Z\). The prefix must satisfy \(R\ge d_M\) and \(\lvert W\rvert\ge d_N\). \\
+\(H',N'\) & Repaired trial totals, \(H'=H_0+R\) and \(N'=N_0-\lvert W\rvert\). \\
+\(c\) & Total penalty of the trial's new victims, \(\sum_{j\in W}\gamma_j\). \\
+\(u\) in a trial & Actual reward of the trial execution, \(\beta_i x+\alpha_i y\). \\
+\(v\) in \(\tau(v)\) & Argument of the tolerance function. The algorithm evaluates it at \(v=u\). \\
+\(\epsilon_{\mathrm{abs}},\epsilon_{\mathrm{rel}}\) & Absolute and relative objective tolerances from PH1. \\
+\(\tau(v)\) & Utility comparison tolerance, \(\epsilon_{\mathrm{abs}}+\epsilon_{\mathrm{rel}}\max\{\lvert v\rvert,\lvert c\rvert\}\). A trial that adds victims after useful work is accepted only if \(u-c>\tau(u)\). \\
+\(s\) & Extra tokens assigned to one accepted prefill, \(\min\{b,q_i-x_i\}\). \\
+
+\multicolumn{2}{@{}l}{\textbf{Final checks, outcomes, and complexity}} \\*
+\(B_f,E_f\) & Final token use and execution count, \(\sum_{i\in U_t}x_i+\lvert\mathcal E_D\rvert\) and \(\lvert\mathcal E_P\rvert+\lvert\mathcal E_D\rvert\). \\
+\(H_f\) & Final free blocks before decode, \(F+\sum_{j\in\mathcal V}c_j^Z-\sum_{i\in\mathcal E_P}a_i^P\). \\
+\(N_f\) & Final resident count, \(\lvert\mathcal R_t\rvert-\lvert\mathcal V\rvert+\lvert\mathcal E_P\cap\mathcal Q_t\rvert\). \\
+\(m_f,A_f\) & Final decode block demand \(\sum_{i\in\mathcal E_D}c_i^D\) and final admission indicator \(\mathbf1_{\{\mathcal E_P\cap\mathcal Q_t\ne\emptyset\}}\). \\
+\textsc{Idle} & No unfinished request has arrived. \\
+\textsc{Reject} & This trial cannot cover its deficits or fails the utility test. \\
+\textsc{NoUsefulWork} & The scan found no legal useful execution. Under the stated assumptions, no legal useful batch exists for the snapshot. \\
+\textsc{PlanFailure} & The constructed batch failed its final validation. \\
+Numerical failure & A calculation produced a nonfinite value. \\
+\(u\) in the cost analysis & Number of unfinished requests, \(\lvert U_t\rvert\). \\
+\(m\) in the slow-path cost analysis & Number of eligible execution candidates. \\
+\(n,r\) in the fast-path cost analysis & Numbers of eligible execution candidates and legal victims, respectively. Here \(r=\lvert\mathcal Z_t\rvert\). \\
+\(m\) in the two-request example & Integer \(m\ge3\) giving both \(F=m\) and the block charge of the larger request. \\
+\(O(\cdot),\log\) & Asymptotic operation count and logarithm. The logarithm base does not affect the stated big-\(O\) bounds. \\
+\(\mathbf1_{\{\cdot\}},\lvert\cdot\rvert\) & Indicator of a condition, and the size of a set or absolute value of a scalar, respectively. \\
+\(\emptyset,\mathbf0,\gets\) & Empty set, all-zero vector, and assignment in the pseudocode, respectively. \\
+\end{longtable}
 
 \end{document}

@@ -427,49 +427,53 @@ def _check_current_request(owners, snap, decision_time, block_manager):
     """Return the live sequence for one selected request after common checks."""
     rid = snap.raw_seq_id
     owner = owners.get(rid)
-    _require(
-        owner is not None and owner[0] == snap.ownership,
-        CATEGORY_OWNERSHIP_MISMATCH,
-        f"seq_id {rid}: expected current owner {snap.ownership!r}, found "
-        f"{owner[0] if owner else None!r}",
-    )
+    if not (owner is not None and owner[0] == snap.ownership):
+        raise _PrecommitError(
+            CATEGORY_OWNERSHIP_MISMATCH,
+            f"seq_id {rid}: expected current owner {snap.ownership!r}, found "
+            f"{owner[0] if owner else None!r}",
+        )
     seq = owner[1]
     arrival = seq.arrival_time
-    _require(
-        isinstance(arrival, (int, float)) and not isinstance(arrival, bool)
-        and math.isfinite(arrival) and arrival <= decision_time,
-        CATEGORY_INELIGIBLE_ACTION,
-        f"seq_id {rid}: arrival_time {arrival!r} is not at or before the "
-        f"decision time {decision_time!r}",
-    )
-    _require(
-        not seq.is_finished(), CATEGORY_INELIGIBLE_ACTION,
-        f"seq_id {rid}: request is finished",
-    )
+    if not (isinstance(arrival, (int, float)) and not isinstance(arrival, bool)
+            and math.isfinite(arrival) and arrival <= decision_time):
+        raise _PrecommitError(
+            CATEGORY_INELIGIBLE_ACTION,
+            f"seq_id {rid}: arrival_time {arrival!r} is not at or before the "
+            f"decision time {decision_time!r}",
+        )
+    if seq.is_finished():
+        raise _PrecommitError(
+            CATEGORY_INELIGIBLE_ACTION,
+            f"seq_id {rid}: request is finished",
+        )
     expected_status = (
         SequenceStatus.WAITING if snap.ownership == lsm.OWNERSHIP_WAITING
         else SequenceStatus.PAUSED
     )
-    _require(
-        seq.get_status() == expected_status, CATEGORY_INELIGIBLE_ACTION,
-        f"seq_id {rid}: status {seq.get_status()!r}, expected "
-        f"{expected_status!r}",
-    )
+    if not (seq.get_status() == expected_status):
+        raise _PrecommitError(
+            CATEGORY_INELIGIBLE_ACTION,
+            f"seq_id {rid}: status {seq.get_status()!r}, expected "
+            f"{expected_status!r}",
+        )
     processed = seq.get_num_prompt_tokens_processed()
     remainder = seq.get_prompt_len() - processed
-    _require(
-        processed >= 0 and remainder >= 0
-        and seq.prompt_processing_finished == (remainder == 0),
-        CATEGORY_INELIGIBLE_ACTION,
-        f"seq_id {rid}: inconsistent prompt progress (processed={processed}, "
-        f"remainder={remainder}, prompt_processing_finished="
-        f"{seq.prompt_processing_finished!r})",
-    )
-    if snap.ownership == lsm.OWNERSHIP_RUNNING:
-        _require(
-            block_manager.is_allocated(seq), CATEGORY_INELIGIBLE_ACTION,
-            f"seq_id {rid}: resident request is not allocated",
+    if not (processed >= 0 and remainder >= 0
+            and seq.prompt_processing_finished == (remainder == 0)):
+        raise _PrecommitError(
+            CATEGORY_INELIGIBLE_ACTION,
+            f"seq_id {rid}: inconsistent prompt progress "
+            f"(processed={processed}, remainder={remainder}, "
+            "prompt_processing_finished="
+            f"{seq.prompt_processing_finished!r})",
         )
+    if snap.ownership == lsm.OWNERSHIP_RUNNING:
+        if not block_manager.is_allocated(seq):
+            raise _PrecommitError(
+                CATEGORY_INELIGIBLE_ACTION,
+                f"seq_id {rid}: resident request is not allocated",
+            )
     return seq
 
 

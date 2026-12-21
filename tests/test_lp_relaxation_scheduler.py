@@ -399,6 +399,37 @@ class LPRelaxationSchedulerTest(unittest.TestCase):
             {"smoke-prefill": "prefill:2", "smoke-decode": "decode"})
         self.assertEqual(result.plan.free_blocks_before_decodes, 1)
 
+    def test_revalidating_the_same_problem_reuses_the_result(self):
+        # One live decision validates its immutable problem three times
+        # (mapper, solve_and_extract, precommit). The same object, or its
+        # canonical result, reuses the last success; anything else is
+        # validated in full, and failures are never reused.
+        prob = lrs._smoke_problem()
+        reversed_prob = dataclasses.replace(
+            prob, requests=tuple(reversed(prob.requests)))
+        calls = []
+        native = lrs._validate_problem_or_raise
+
+        def counting(p, *args):
+            calls.append(p)
+            return native(p, *args)
+        with mock.patch.object(lrs, "_validate_problem_or_raise", counting):
+            lrs._last_validated = None
+            canonical = lrs.validate_problem(reversed_prob)
+            self.assertIs(lrs.validate_problem(reversed_prob), canonical)
+            self.assertIs(lrs.validate_problem(canonical), canonical)
+            self.assertEqual(len(calls), 1)
+            equal_copy = dataclasses.replace(reversed_prob)
+            self.assertEqual(lrs.validate_problem(equal_copy), canonical)
+            self.assertEqual(len(calls), 2)
+            bad = dataclasses.replace(prob, b_max=0)
+            self.assertIsInstance(lrs.validate_problem(bad), lrs.Failure)
+            self.assertIsInstance(lrs.validate_problem(bad), lrs.Failure)
+            self.assertEqual(len(calls), 4)
+        self.assertEqual(
+            actions(lrs.solve_and_extract(canonical).plan),
+            actions(lrs.solve_and_extract(reversed_prob).plan))
+
     def test_obsolete_fields_removed_without_compatibility(self):
         problem_fields = {f.name for f in dataclasses.fields(lrs.LPProblem)}
         request_fields = {f.name for f in dataclasses.fields(lrs.RequestInput)}
@@ -481,6 +512,65 @@ class LPRelaxationSchedulerTest(unittest.TestCase):
                 self.assertIsInstance(solved, lrs.Failure)
                 self.assertIsNone(solved.solver)
 
+    def test_skipping_per_request_checks(self):
+        # The state mapper builds every request record from values it has
+        # already checked and validates with per_request_checks=False
+        # (D-39). That keeps the problem-level, rank, and completion-bonus
+        # checks and skips the other per-request checks.
+        base = problem(
+            [decoder("d", 1, 1, 2, alpha=1.0), waiting("w", 2, 3, 1, beta=1.0),
+             resident_prefill("p", 3, 2, 1)],
+            b=4, c=2, s=2, n=3, free=1, h=0,
+        )
+
+        def with_req(rid, **kw):
+            reqs = tuple(dataclasses.replace(r, **kw)
+                         if r.request_id == rid else r for r in base.requests)
+            return dataclasses.replace(base, requests=reqs)
+
+        def check(prob, skip):
+            lrs._last_validated = None
+            return lrs.validate_problem(prob, per_request_checks=not skip)
+
+        self.assertEqual(check(base, True), check(base, False))
+        still_rejected = [
+            dataclasses.replace(base, b_max=0),
+            dataclasses.replace(base, m_free=-1),
+            dataclasses.replace(base, resident_count=1),
+            with_req("w", order_key=(1,)),
+            with_req("w", request_id="d"),
+            dataclasses.replace(base, legal_preemption_ids=frozenset({"x"})),
+            with_req("w", service_rank=None),
+            with_req("d", service_rank=float("nan")),
+            with_req("d", victim_rank=None),
+            with_req("p", victim_rank=float("inf")),
+            with_req("d", service_rank="0"),
+        ]
+        for bad in still_rejected:
+            with self.subTest(bad=bad):
+                skipped, full = check(bad, True), check(bad, False)
+                self.assertIsInstance(skipped, lrs.Failure)
+                self.assertEqual((skipped.category, skipped.reason),
+                                 (full.category, full.reason))
+        # What the mapper's own construction guarantees instead.
+        now_accepted = [
+            with_req("w", prefill_upper_bound=3),
+            with_req("d", decode_demand=2),
+            with_req("w", preemption_recovery=1),
+            with_req("w", prefill_token_utility=-1.0),
+            with_req("p", prefill_fixed_charge=1),
+        ]
+        for bad in now_accepted:
+            with self.subTest(bad=bad):
+                self.assertIsInstance(check(bad, False), lrs.Failure)
+                self.assertIsInstance(check(bad, True), lrs.LPProblem)
+        # Later full-check calls on the same object reuse the result.
+        lrs._last_validated = None
+        accepted = lrs.validate_problem(now_accepted[0],
+                                        per_request_checks=False)
+        self.assertIs(lrs.validate_problem(now_accepted[0]), accepted)
+        lrs._last_validated = None
+
     # -- LP rows and relaxed validation -------------------------------------
 
     def row_fixture(self, **over):
@@ -514,6 +604,23 @@ class LPRelaxationSchedulerTest(unittest.TestCase):
                 for label, value in zip(labels, matrix):
                     self.assertAlmostEqual(value, res[label], places=9,
                                            msg=label)
+                # The solver's explicit-H form: with H set from the request
+                # values, its rows give the same residuals and its equality
+                # row holds.
+                _, full, e_ub, e_eq, lower, upper = lrs._build_sparse_lp(prob)
+                self.assertEqual((lower[-1], upper[-1]), (-np.inf, np.inf))
+                h_value = prob.m_free + sum(
+                    r.preemption_recovery * v[3 * n + i]
+                    for i, r in enumerate(prob.requests) if r.resident) - sum(
+                    r.prefill_fixed_charge * v[2 * n + i]
+                    for i, r in enumerate(prob.requests))
+                explicit = full @ np.array(v + [h_value]) - np.concatenate(
+                    [e_ub, e_eq])
+                for label, value in zip(labels, explicit):
+                    self.assertAlmostEqual(value, res[label], places=9,
+                                           msg=f"explicit {label}")
+                self.assertEqual(explicit.size, len(labels) + 1)
+                self.assertAlmostEqual(explicit[-1], 0.0, places=9)
 
         # Hand-computed residuals for one point (h = 1).
         prob = canon(self, self.row_fixture())
@@ -577,6 +684,69 @@ class LPRelaxationSchedulerTest(unittest.TestCase):
                 self.assertEqual(result.category, "constraint_violation")
                 self.assertEqual(result.outcome, lrs.OUTCOME_NUMERICAL)
                 self.assertIn(f"raw {label} residual", result.reason)
+
+    def test_vectorized_relaxed_validation_matches_reference(self):
+        # validate_relaxed_solution accepts through a vectorized path and
+        # sends every other vector to the reference path. Both must give
+        # the identical result, bit for bit, and the vectorized path must
+        # accept exactly the vectors the reference path accepts.
+        rng = random.Random(11)
+        problems = [canon(self, self.row_fixture(h=h)) for h in (0, 1)]
+        problems += [
+            canon(self, self.row_fixture(free=0)),
+            canon(self, lrs._smoke_problem()),
+        ]
+        accepted = rejected = 0
+        for prob in problems:
+            n = len(prob.requests)
+            solved = lrs.solve_relaxation(prob)
+            self.assertEqual(solved.category, lrs.CATEGORY_OPTIMAL)
+            optimum = list(solved.raw_vector)
+            vectors = [optimum, [-0.0] * (4 * n)]
+            for scale in (EPS / 4, EPS * 4, 1e-3, 0.5):
+                for _ in range(40):
+                    vectors.append([v + rng.uniform(-scale, scale)
+                                    for v in optimum])
+            for _ in range(40):
+                vectors.append([rng.choice((0.0, 1.0, rng.random()))
+                                for _ in range(4 * n)])
+            vectors += [optimum[:-1], optimum[:-1] + [math.inf],
+                        optimum[:-1] + [math.nan], ["x"] * (4 * n)]
+            for v in vectors:
+                reference = lrs._validate_relaxed_reference(prob, v)
+                fast = lrs._accept_relaxed_vectorized(prob, v)
+                self.assertEqual(lrs.validate_relaxed_solution(prob, v),
+                                 reference)
+                if isinstance(reference, lrs.RelaxedSolution):
+                    accepted += 1
+                    self.assertEqual(fast, reference)
+                    self.assertEqual(
+                        [math.copysign(1, d.x) for d in fast.decisions],
+                        [math.copysign(1, d.x) for d in reference.decisions])
+                else:
+                    rejected += 1
+                    self.assertIsNone(fast)
+        self.assertGreater(accepted, 100)
+        self.assertGreater(rejected, 100)
+
+    def test_vectorized_relaxed_validation_defers_completion_problems(self):
+        prob = canon(self, lrs.LPProblem(**{
+            **{f.name: getattr(self.row_fixture(), f.name)
+               for f in dataclasses.fields(lrs.LPProblem)},
+            "requests": tuple(
+                lrs.CompletionBonusRequestInput(
+                    **{f.name: getattr(r, f.name)
+                       for f in dataclasses.fields(lrs.RequestInput)},
+                    completion_bonus=0.5)
+                if r.request_id == "w0" else r
+                for r in self.row_fixture().requests),
+        }))
+        solved = lrs.solve_relaxation(prob)
+        self.assertIsNone(
+            lrs._accept_relaxed_vectorized(prob, solved.raw_vector))
+        self.assertIsInstance(
+            lrs.validate_relaxed_solution(prob, solved.raw_vector),
+            lrs.RelaxedSolution)
 
     def test_relaxed_bounds_projection_and_raw_versus_normalized(self):
         prob = canon(self, self.row_fixture())
@@ -945,6 +1115,30 @@ class LPRelaxationSchedulerTest(unittest.TestCase):
         self.assertTrue(legal and useful)
         self.assertAlmostEqual(util, 99.9, places=9)
 
+    def test_chunk_rounds_up_only_within_integrality_tol(self):
+        # ABSTRACT: a solver rounding error just below a whole number is
+        # rounded up; anything further below is floored as before.
+        tol = lrs.NumericalPolicy().integrality_tol
+        for x_value, chunk in [(2.0 - 2e-15, 2), (2.0 - tol, 2),
+                               (2.0 - 3 * tol, 1), (1.9, 1), (2.0, 2)]:
+            with self.subTest(x=x_value):
+                self.assertEqual(lrs._whole_tokens(x_value, tol), chunk)
+        # Budget 2: with x = 2 - 2e-15 the resident takes both tokens. A
+        # floored chunk of 1 would leave one token for a 1-token admission
+        # of the waiting request (the case seen in a recorded trace).
+        for x_value, expected in [
+                (2.0 - 2e-15, {"p": "prefill:2"}),
+                (1.9, {"p": "prefill:1", "w": "prefill:1"})]:
+            with self.subTest(plan_x=x_value):
+                prob = problem(
+                    [resident_prefill("p", 1, 2, 0, beta=1.0,
+                                      preemptible=False),
+                     waiting("w", 2, 5, 0, beta=0.5)],
+                    b=2, c=5, s=2, n=2, free=0, h=0)
+                _, _, plan = self.extract(prob, {
+                    "p": {"x": x_value, "I": 1.0}})
+                self.assertEqual(actions(plan), expected)
+
     def test_chunk_floor_and_minimum_one(self):
         # ABSTRACT: chunk = floor(1.7) = 1; the decode then uses the last token.
         prob = problem(
@@ -1118,15 +1312,25 @@ class LPRelaxationSchedulerTest(unittest.TestCase):
         self.assertEqual((failure.category, failure.outcome),
                          (lrs.CATEGORY_NONFINITE, lrs.OUTCOME_NUMERICAL))
 
-        # LP construction overflow (S_max * charge): solver not called.
+        # A nonfinite LP coefficient is reported before solving.
         prob = problem([waiting("w", 1, 1, big, beta=1.0)], b=1, c=1, s=2,
                        n=1, free=big, h=0)
-        with mock.patch.object(lrs, "linprog") as patched:
+        built = lrs._build_sparse_lp(canon(self, prob))
+        built[1].data[0] = np.inf
+        with mock.patch.object(lrs, "_build_sparse_lp",
+                               return_value=built), \
+                mock.patch.object(lrs, "_solve_with_highs") as patched:
             failure = lrs.solve_and_extract(prob)
         patched.assert_not_called()
         self.assertEqual((failure.stage, failure.outcome, failure.category),
                          (lrs.STAGE_SOLVER, lrs.OUTCOME_NUMERICAL,
                           lrs.CATEGORY_NONFINITE))
+        # The explicit-H form forms no S_max * charge product, so the same
+        # huge charge reaches the solver; HiGHS treats values of 1e20 and
+        # more as infinite and reports a structured solver failure.
+        failure = lrs.solve_and_extract(prob)
+        self.assertIsInstance(failure, lrs.Failure)
+        self.assertEqual(failure.stage, lrs.STAGE_SOLVER)
 
         # Objective recomputation overflow in solver-result normalization.
         fake = types.SimpleNamespace(status=0, success=True, x=np.array([2.0, 2.0]),
@@ -1161,7 +1365,7 @@ class LPRelaxationSchedulerTest(unittest.TestCase):
     def test_solver_outcome_distinctions_with_fake_results(self):
         prob = self.row_fixture()
         good = canon(self, prob)
-        expected_len = 4 * len(good.requests)
+        expected_len = 4 * len(good.requests) + 1  # plus the H column
 
         def fake(status, success=False, x=None, fun=None, message="m"):
             return types.SimpleNamespace(status=status, success=success, x=x,
@@ -1183,7 +1387,8 @@ class LPRelaxationSchedulerTest(unittest.TestCase):
         ]
         for raw, category, outcome in cases:
             with self.subTest(category=category, status=raw.status):
-                with mock.patch.object(lrs, "linprog", return_value=raw):
+                with mock.patch.object(lrs, "_solve_with_highs",
+                                       return_value=raw):
                     result = lrs.solve_and_extract(prob)
                 self.assertIsInstance(result, lrs.Failure)
                 self.assertEqual((result.category, result.outcome),
@@ -1193,13 +1398,13 @@ class LPRelaxationSchedulerTest(unittest.TestCase):
                 self.assertEqual(result.solver.diagnostics.message,
                                  raw.message)
                 self.assertEqual(result.solver.diagnostics.iterations, 3)
-        with mock.patch.object(lrs, "linprog",
+        with mock.patch.object(lrs, "_solve_with_highs",
                                side_effect=RuntimeError("boom")):
             result = lrs.solve_and_extract(prob)
         self.assertEqual((result.category, result.outcome),
                          ("exception", lrs.OUTCOME_NUMERICAL))
         # A status-0 vector failing relaxed validation keeps diagnostics.
-        with mock.patch.object(lrs, "linprog", return_value=fake(
+        with mock.patch.object(lrs, "_solve_with_highs", return_value=fake(
                 0, success=True, x=np.zeros(expected_len), fun=0.0)):
             result = lrs.solve_and_extract(prob)
         self.assertEqual((result.stage, result.outcome),
@@ -1209,15 +1414,76 @@ class LPRelaxationSchedulerTest(unittest.TestCase):
 
     def test_single_solver_invocation_on_success(self):
         prob = mass_preemption(positive=True)
-        with mock.patch.object(lrs, "linprog", wraps=lrs.linprog) as spy:
+        with mock.patch.object(lrs, "_solve_with_highs",
+                               wraps=lrs._solve_with_highs) as spy:
             result = lrs.solve_and_extract(prob)
         self.assertIsInstance(result, lrs.SchedulingSuccess, result)
         self.assertEqual(spy.call_count, 1)
-        kwargs = spy.call_args.kwargs
-        self.assertEqual(kwargs["method"], "highs-ds")
-        self.assertEqual(kwargs["options"], {"presolve": True})
-        self.assertEqual(set(kwargs), {"A_ub", "b_ub", "bounds", "method",
-                                       "options"})
+        self.assertEqual(lrs.SOLVER_METHOD, "highs-ds")
+        options = (("presolve", False), ("dual_feasibility_tolerance", 1e-9))
+        self.assertEqual(lrs.SOLVER_OPTIONS, options)
+        diagnostics = result.solver.diagnostics
+        self.assertEqual(
+            (diagnostics.solver, diagnostics.method, diagnostics.options),
+            (lrs.SOLVER_NAME, "highs-ds", options))
+
+    def test_direct_highs_matches_linprog(self):
+        # The direct HiGHS call must return what scipy.optimize.linprog
+        # returns for the same LP, method, and options: status, success,
+        # message, iterations, objective, and the exact primal vector.
+        from scipy import sparse
+        from scipy.optimize import linprog
+        rng = random.Random(20261208)
+        probs = [canon(self, self.row_fixture(h=h)) for h in (0, 1)]
+        probs += [canon(self, mass_preemption(positive=True))]
+        probs += [canon(self, self.random_state(rng, i)) for i in range(60)]
+        # Solver-reported infeasibility (status 2).
+        probs.append(canon(self, problem(
+            [waiting("w", 1, 1, 3, beta=1.0)], b=1, c=1, s=1, n=1, free=2,
+            h=0)))
+        statuses = set()
+        for prob in probs:
+            # The dense form of _build_lp is the substituted sparse form.
+            dense_c, dense, dense_rhs, _, _ = lrs._build_lp(prob)
+            c, matrix, b_ub, b_eq, _, _ = lrs._build_sparse_lp(
+                prob, explicit_h=False)
+            self.assertEqual(b_eq.size, 0)
+            reference = sparse.csc_matrix(dense)
+            for name in ("indptr", "indices", "data"):
+                np.testing.assert_array_equal(getattr(matrix, name),
+                                              getattr(reference, name))
+            # The solver's explicit-H form, solved both ways.
+            c, matrix, b_ub, b_eq, lower, upper = lrs._build_sparse_lp(prob)
+            self.assertTrue(matrix.has_sorted_indices)
+            self.assertTrue(np.all(matrix.data != 0))
+            full = matrix.toarray()
+            bounds = [(None if lo == -np.inf else lo,
+                       None if hi == np.inf else hi)
+                      for lo, hi in zip(lower, upper)]
+            for presolve, dual_tol in ((False, 1e-9), (True, 1e-9),
+                                       (False, 1e-7)):
+                settings = (("presolve", presolve),
+                            ("dual_feasibility_tolerance", dual_tol))
+                with mock.patch.object(lrs, "SOLVER_OPTIONS", settings):
+                    got = lrs._solve_with_highs(c, matrix, b_ub, b_eq,
+                                                lower, upper)
+                want = linprog(c, A_ub=full[:b_ub.size], b_ub=b_ub,
+                               A_eq=full[b_ub.size:], b_eq=b_eq,
+                               bounds=bounds, method="highs-ds",
+                               options=dict(settings))
+                statuses.add(want.status)
+                with self.subTest(problem=prob.problem_id, presolve=presolve,
+                                  dual_tol=dual_tol):
+                    self.assertEqual(
+                        (got.status, got.success, got.message, got.nit,
+                         got.fun),
+                        (want.status, want.success, want.message, want.nit,
+                         want.fun))
+                    if want.x is None:
+                        self.assertIsNone(got.x)
+                    else:
+                        np.testing.assert_array_equal(got.x, want.x)
+        self.assertEqual(statuses, {0, 2})
 
     def test_final_plan_rejection_is_not_impossibility(self):
         prob = mass_preemption(positive=True)

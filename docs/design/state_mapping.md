@@ -83,7 +83,10 @@ scheduling decision proceeds as follows:
    The function receives no mutable `Sequence`, scheduler, block manager,
    callback, or engine object, and it performs no solve.
 4. *Construct the problem.* Build the immutable `LPProblem` from the captured
-   data, ranks, and validated coefficients.
+   data, ranks, and validated coefficients. *(amended 2026-12-21, D-39)*
+   Validate it with the per-request field checks off: those fields come from
+   the checks above, so only the problem-level, rank, and completion-bonus
+   checks run.
 
 Ranks and coefficients are fixed for the whole decision: solve, extraction,
 precommit validation, and execution use the values carried in the immutable

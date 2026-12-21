@@ -1,0 +1,40 @@
+    engine = pilot.build_gpu_engine_class(selection)(*configs)
+  File "/home/atjoshi_umass_edu/LPServe/sarathi/engine/base_llm_engine.py", line 110, in __init__
+    self._init_workers_ray()
+  File "/home/atjoshi_umass_edu/LPServe/sarathi/engine/base_llm_engine.py", line 219, in _init_workers_ray
+    self._run_workers(
+  File "/home/atjoshi_umass_edu/LPServe/scripts/soft_slo_pilot.py", line 1216, in _run_workers
+    result = super()._run_workers(method, *args, **kwargs)
+  File "/home/atjoshi_umass_edu/LPServe/sarathi/engine/base_llm_engine.py", line 476, in _run_workers
+    all_outputs = ray.get(all_outputs)
+  File "/home/atjoshi_umass_edu/LPServe/env/lib/python3.10/site-packages/ray/_private/auto_init_hook.py", line 22, in auto_init_wrapper
+    return fn(*args, **kwargs)
+  File "/home/atjoshi_umass_edu/LPServe/env/lib/python3.10/site-packages/ray/_private/client_mode_hook.py", line 134, in wrapper
+    return func(*args, **kwargs)
+  File "/home/atjoshi_umass_edu/LPServe/env/lib/python3.10/site-packages/ray/_private/worker.py", line 2986, in get
+    values, debugger_breakpoint = worker.get_objects(
+  File "/home/atjoshi_umass_edu/LPServe/env/lib/python3.10/site-packages/ray/_private/worker.py", line 1050, in get_objects
+    raise value.as_instanceof_cause()
+ray.exceptions.RayTaskError(DistNetworkError): [36mray::RayWorker.execute_method()[39m (pid=1554856, ip=10.100.20.52, actor_id=0871aa7abd6aea66871c8b7a01000000, repr=<sarathi.engine.ray_utils.RayWorker object at 0x79c9ceec6c80>)
+  File "/home/atjoshi_umass_edu/LPServe/sarathi/engine/ray_utils.py", line 32, in execute_method
+    return executor(*args, **kwargs)
+  File "/home/atjoshi_umass_edu/LPServe/env/lib/python3.10/site-packages/torch/utils/_contextlib.py", line 115, in decorate_context
+    return func(*args, **kwargs)
+  File "/home/atjoshi_umass_edu/LPServe/sarathi/utils/threading_utils.py", line 17, in synced_method
+    return method(self, *args, **kwargs)
+  File "/home/atjoshi_umass_edu/LPServe/sarathi/worker/base_worker.py", line 108, in init_model
+    _init_distributed_environment(
+  File "/home/atjoshi_umass_edu/LPServe/sarathi/worker/base_worker.py", line 263, in _init_distributed_environment
+    torch.distributed.init_process_group(
+  File "/home/atjoshi_umass_edu/LPServe/env/lib/python3.10/site-packages/torch/distributed/c10d_logger.py", line 75, in wrapper
+    return func(*args, **kwargs)
+  File "/home/atjoshi_umass_edu/LPServe/env/lib/python3.10/site-packages/torch/distributed/c10d_logger.py", line 89, in wrapper
+    func_return = func(*args, **kwargs)
+  File "/home/atjoshi_umass_edu/LPServe/env/lib/python3.10/site-packages/torch/distributed/distributed_c10d.py", line 1305, in init_process_group
+    store, rank, world_size = next(rendezvous_iterator)
+  File "/home/atjoshi_umass_edu/LPServe/env/lib/python3.10/site-packages/torch/distributed/rendezvous.py", line 199, in _tcp_rendezvous_handler
+    store = _create_c10d_store(result.hostname, result.port, rank, world_size, timeout, use_libuv)
+  File "/home/atjoshi_umass_edu/LPServe/env/lib/python3.10/site-packages/torch/distributed/rendezvous.py", line 174, in _create_c10d_store
+    return TCPStore(
+torch.distributed.DistNetworkError: The server socket has failed to listen on any local network address. The server socket has failed to bind to [::]:48774 (errno: 98 - Address already in use). The server socket has failed to bind to 0.0.0.0:48774 (errno: 98 - Address already in use).
+RESULT: FAIL
