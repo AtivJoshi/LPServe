@@ -27,7 +27,21 @@ multiplies the prompt-token reward by ``1 + eps * k_i``, where ``k_i`` counts
 the arrived unfinished requests that arrived after request ``i`` (0 for the
 newest; an evicted request keeps its arrival time). It orders prompt work
 oldest first; ``eps * (n - 1) < 1`` is required so the spread stays below
-the eviction penalty. The study uses one common target class.
+the eviction penalty. The fixed-load study uses one common target class.
+
+Per-request targets and SLO policies (coefficient-policy milestone,
+docs/plans/direct_scheduling_milestone_1_coefficient_policies.md).
+``--target-group NAME:SHARE:TTFT:TBT`` (repeated) assigns classes at random
+and ``--ttft-range``/``--tbt-range`` draw log-uniform targets per request,
+reported in three equal-width log bins of the gap target. The draw uses its
+own random stream, so arrivals, lengths, and tokens are unchanged. Every
+request's gap target is passed to the engine as ``time_between_tokens``;
+native SLAI reads it and the other schedulers ignore it. ``--policy slai``
+runs native SLAI with a fixed offset under the same limits.
+``--slo-policy JSON`` gives the LP scheduler the policy
+``slo_coefficients.SloPolicy(**JSON)`` in place of ``fixed_load_utility``.
+Its batch-duration mean covers the engine steps of the same run, starting
+empty; native SLAI's own mean also includes the warm-up.
 
 Admission reserve. ``--reserve-blocks-per-resident r`` (both policies) sets
 the shared block manager's admission watermark before every decision to
@@ -62,6 +76,7 @@ GPU run, from the repository root, on an allocated node:
 import argparse
 import contextlib
 import copy
+import dataclasses
 import functools
 import hashlib
 import json
@@ -78,6 +93,7 @@ from unittest import mock
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 import check_adapted_vllm_gpu as adapted  # noqa: E402
+import slo_coefficients as slo  # noqa: E402
 import soft_slo_pilot as pilot  # noqa: E402
 from check_adapted_vllm_gpu import (central_state,  # noqa: E402
                                     instrument_block_manager,
@@ -103,7 +119,9 @@ DEFAULT_WARMUP_REQUESTS = 16
 WARMUP_SEED_OFFSET = 1_000_000
 START_DELAY_SECONDS = 0.2
 CONFIGURED_TRIPLE = pilot.CONFIGURED_TRIPLE  # unused: the hook overrides it
-POLICIES = ("sarathi", "lp")
+POLICIES = ("sarathi", "slai", "lp")
+TARGET_SEED_OFFSET = 2_000_000
+TARGET_BINS = ("t1_tightest", "t2_middle", "t3_loosest")
 
 LP_STAGE_FUNCTIONS = (
     ("lsm", "map_scheduler_state"),
@@ -158,6 +176,42 @@ def make_workload(*, seed, num_requests, rate=None, interval=None,
                 output_range=list(output_range), requests=requests)
 
 
+def assign_targets(workload, *, groups=None, ttft_range=None,
+                   tbt_range=None):
+    """A copy of ``workload`` whose requests carry ``slo_class``,
+    ``ttft_target``, and ``tbt_target``. ``groups`` is a list of
+    ``(name, share, ttft, tbt)`` with shares summing to 1; otherwise both
+    ranges are given and targets are independent log-uniform draws."""
+    import numpy as np
+    check((groups is None) == (ttft_range is not None)
+          == (tbt_range is not None), "set target groups or both ranges")
+    rng = np.random.default_rng(workload["seed"] + TARGET_SEED_OFFSET)
+    n = len(workload["requests"])
+    if groups is not None:
+        check(abs(sum(g[1] for g in groups) - 1) < 1e-9
+              and all(g[1] > 0 and g[2] > 0 and g[3] > 0 for g in groups)
+              and len({g[0] for g in groups}) == len(groups),
+              f"bad target groups {groups}")
+        picks = rng.choice(len(groups), size=n, p=[g[1] for g in groups])
+        targets = [(groups[i][0], float(groups[i][2]), float(groups[i][3]))
+                   for i in picks]
+        spec = dict(groups=[list(g) for g in groups])
+    else:
+        for low, high in (ttft_range, tbt_range):
+            check(0 < low < high, "target ranges must be positive")
+        logs = [np.log(ttft_range), np.log(tbt_range)]
+        draws = [np.exp(rng.uniform(lo, hi, n)) for lo, hi in logs]
+        low, high = logs[1]
+        targets = []
+        for ttft, tbt in zip(*draws):
+            b = min(2, int(3 * (np.log(tbt) - low) / (high - low)))
+            targets.append((TARGET_BINS[b], float(ttft), float(tbt)))
+        spec = dict(ttft_range=list(ttft_range), tbt_range=list(tbt_range))
+    requests = [dict(r, slo_class=c, ttft_target=a, tbt_target=b)
+                for r, (c, a, b) in zip(workload["requests"], targets)]
+    return dict(workload, target_spec=spec, requests=requests)
+
+
 def workload_hash(workload):
     text = json.dumps(workload, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(text.encode()).hexdigest()
@@ -172,7 +226,8 @@ def policy_config(policy, *, chunk_size, max_num_seqs,
                   prompt_tokens_per_decode=None, boost=True,
                   schedule_delay=0.0, discard_penalty_per_token=0.0,
                   age_order_step=0.0, reserve_blocks_per_resident=0.0,
-                  validation_reuse=True):
+                  validation_reuse=True, slo_policy=None, slai_offset=None,
+                  slai_fcfs=None):
     """The matched limits of one run. Unsupported combinations fail.
     ``schedule_delay`` (seconds) adds a busy wait after every nonempty
     ``schedule()`` call: the overhead-matched control.
@@ -197,16 +252,37 @@ def policy_config(policy, *, chunk_size, max_num_seqs,
     check(isinstance(max_num_seqs, int) and 0 < max_num_seqs < chunk_size,
           f"max_num_seqs ({max_num_seqs}) must be positive and below "
           f"chunk_size ({chunk_size}) so Sarathi stays within its budget")
+    check(policy == "slai" or (slai_offset is None and slai_fcfs is None),
+          "SLAI options apply only to SLAI")
+    check(policy == "lp" or slo_policy is None,
+          "slo_policy applies only to the LP scheduler")
     config = dict(policy=policy, chunk_size=chunk_size,
                   max_num_seqs=max_num_seqs,
                   schedule_delay_seconds=float(schedule_delay),
                   reserve_blocks_per_resident=float(
                       reserve_blocks_per_resident))
-    if policy == "sarathi":
+    if policy != "lp":
         check(prompt_tokens_per_decode is None and boost and kappa == 0
               and age_order_step == 0 and validation_reuse,
-              "LP options do not apply to Sarathi")
+              "LP options do not apply to Sarathi or SLAI")
+    if policy == "sarathi":
         config.update(fcfs=True, enable_dynamic_chunking_schedule=False)
+    elif policy == "slai":
+        check(isinstance(slai_offset, (int, float)) and slai_offset > 0
+              and isinstance(slai_fcfs, bool),
+              "SLAI needs a positive slai_offset and slai_fcfs")
+        check(reserve_blocks_per_resident == 0,
+              "the reserve counts scheduler.running, which SLAI limits to "
+              "the last batch")
+        config.update(slai_offset=slai_offset, slai_fcfs=slai_fcfs)
+    elif slo_policy is not None:
+        check(prompt_tokens_per_decode is None and boost and kappa == 0
+              and age_order_step == 0,
+              "slo_policy replaces the fixed-load coefficient options")
+        config.update(b_max=chunk_size, c_max=chunk_size, s_max=max_num_seqs,
+                      slo_policy=dataclasses.asdict(
+                          slo.SloPolicy(**slo_policy)),
+                      validation_reuse=bool(validation_reuse))
     else:
         q = prompt_tokens_per_decode
         check(isinstance(q, (int, float)) and not isinstance(q, bool)
@@ -302,6 +378,7 @@ class SchedulingRecorder:
 
     def __init__(self, scheduler, config, clock):
         self.current = None
+        self.durations = slo.BatchDurations()
         self.keep_problem = False
         self._restore = []
         native_schedule = scheduler.schedule
@@ -347,9 +424,27 @@ class SchedulingRecorder:
         import lpserve_state_mapping as lsm
         modules = dict(lsm=lsm, lrs=lrs, lpe=lpe)
 
+        slo_policy = (slo.SloPolicy(**config["slo_policy"])
+                      if config.get("slo_policy") else None)
+
+        def slo_hook():
+            start = time.perf_counter()
+            timing = timing_inputs(clock, time.monotonic())
+            mean_batch = self.durations.mean(slo_policy.batch_estimate)
+            policy = slo.coefficient_policy(
+                slo_policy, timing, b_max=config["b_max"],
+                c_max=config["c_max"], mean_batch=mean_batch)
+            if self.current is not None:
+                self.current["mean_batch"] = mean_batch
+                self.current["timing"] = timing
+            self._add("coefficient_hook", time.perf_counter() - start)
+            return policy
+
         def hook():
             start = time.perf_counter()
             timing = timing_inputs(clock, time.monotonic())
+            if self.current is not None:
+                self.current["timing"] = timing
             policy = functools.partial(
                 fixed_load_utility, timing=timing, b_max=config["b_max"],
                 c_max=config["c_max"], decode_weight=config["decode_weight"],
@@ -360,7 +455,8 @@ class SchedulingRecorder:
                 rank_cache={})
             self._add("coefficient_hook", time.perf_counter() - start)
             return policy
-        self._set(scheduler, "_coefficient_policy", hook)
+        self._set(scheduler, "_coefficient_policy",
+                  hook if slo_policy is None else slo_hook)
         if not config.get("validation_reuse", True):
             native_validate = lrs.validate_problem
 
@@ -391,6 +487,7 @@ class SchedulingRecorder:
             if (name == "map_scheduler_state" and self.keep_problem
                     and self.current is not None):
                 self.current["problem"] = getattr(result, "lp_problem", None)
+                self.current["snapshot"] = result
             return result
         self._set(owner, name, wrapper)
 
@@ -398,7 +495,8 @@ class SchedulingRecorder:
         self.keep_problem = keep_problem
         self.current = dict(schedule_seconds=None, stages={}, problem=None,
                             outputs=None, added_delay_seconds=0.0,
-                            watermark_blocks=None)
+                            watermark_blocks=None, snapshot=None,
+                            timing=None, mean_batch=None)
 
     def end(self):
         record, self.current = self.current, None
@@ -437,6 +535,14 @@ def lp_breakdown(stages):
 # ---------------------------------------------------------------------------
 # Run loop
 # ---------------------------------------------------------------------------
+
+
+def has_unfinished(scheduler):
+    """Unfinished work of any policy. Native SLAI keeps only the last batch
+    in ``running`` and queues its other residents separately."""
+    return bool(scheduler.has_unfinished_seqs()
+                or getattr(scheduler, "decode_queue", None)
+                or getattr(scheduler, "paused_prefills", None))
 
 
 def run_workload(engine, config, workload, targets, *, label,
@@ -482,25 +588,28 @@ def run_workload(engine, config, workload, targets, *, label,
                         temperature=pilot.TEMPERATURE,
                         max_tokens=r["max_tokens"],
                         ignore_eos=pilot.IGNORE_EOS, stop=None),
-                    arrival_time=arrival)
+                    arrival_time=arrival,
+                    time_between_tokens=r.get("tbt_target", tbt_target))
                 added = set(seq_map) - before
                 check(len(added) == 1, f"{label}: registration of {r['name']}")
                 sid = added.pop()
-                clock.register(seq_map[sid], r["name"], SLO_CLASS,
-                               ttft_target, tbt_target, PRIORITY)
+                clock.register(seq_map[sid], r["name"],
+                               r.get("slo_class", SLO_CLASS),
+                               r.get("ttft_target", ttft_target),
+                               r.get("tbt_target", tbt_target), PRIORITY)
                 run["cohort"].append(dict(
                     seq_id=sid, name=r["name"], arrival_time=arrival,
                     registered_at=time.monotonic(), prompt_len=r["prompt_len"],
                     max_tokens=r["max_tokens"]))
                 next_request += 1
             if (next_request == len(requests)
-                    and not scheduler.has_unfinished_seqs()):
+                    and not has_unfinished(scheduler)):
                 run["stop_reason"] = "drained"
                 break
             if now >= cutoff:
                 run["stop_reason"] = "drain_limit"
                 break
-            if not scheduler.has_unfinished_seqs():
+            if not has_unfinished(scheduler):
                 wake = min(t0 + requests[next_request]["arrival_offset"],
                            cutoff)
                 time.sleep(max(0.0, wake - time.monotonic()))
@@ -541,8 +650,21 @@ def run_workload(engine, config, workload, targets, *, label,
                         **_timing_record(record))
             if record["problem"] is not None:
                 step["lp_problem"] = to_jsonable(record["problem"])
+                step["snapshot"] = to_jsonable({
+                    k: v for k, v in vars(record["snapshot"]).items()
+                    if k != "lp_problem"})
+                step["timing"] = {str(k): to_jsonable(v)
+                                  for k, v in record["timing"].items()}
+                step["mean_batch"] = record["mean_batch"]
             if config["policy"] == "lp" and scheduled:
                 lp_decisions += 1
+            if scheduled:
+                prefill_tokens = sum(chunk for _, chunk in scheduled)
+                recorder.durations.observe(
+                    returned - started, prefill_tokens=prefill_tokens,
+                    tokens=prefill_tokens + sum(
+                        chunk == 0 for _, chunk in scheduled),
+                    budget=config["chunk_size"])
             step["events"] = len(clock.observe(
                 returned, index, scheduled, preempted,
                 engine.validation_sampler_outputs, outputs))
@@ -610,6 +732,54 @@ def tail_metrics(rows, cutoff):
                 ttft_by_arrival_quarter=ttft_by_arrival_quarter(rows, cutoff))
 
 
+def decode_service(run):
+    """Decode omissions and useful output rate. A stream is ready from the
+    step after its prompt completes (or completes again after an eviction)
+    until it finishes. An omission is a ready stream left out of a nonempty
+    batch."""
+    clock = run["clock"]
+    left = {c["seq_id"]: c["prompt_len"] for c in run["cohort"]}
+    outputs = {c["seq_id"]: 0 for c in run["cohort"]}
+    total = {c["seq_id"]: c["max_tokens"] for c in run["cohort"]}
+    ready, by_class = set(), {}
+    batches_with = opportunities = omitted = 0
+    for s in run["steps"]:
+        for sid in s["preempted"]:
+            # Recomputation merges the outputs into the prompt.
+            ready.discard(sid)
+            left[sid] = s["victim_context"][sid]
+        if not s["scheduled"]:
+            continue
+        decoded = {sid for sid, chunk in s["scheduled"] if chunk == 0}
+        opportunities += len(ready)
+        skipped = ready - decoded
+        omitted += len(skipped)
+        batches_with += bool(skipped)
+        for sid in ready:
+            row = by_class.setdefault(
+                clock.requests[sid]["slo_class"], [0, 0])
+            row[0] += 1
+            row[1] += sid in skipped
+        for sid, chunk in s["scheduled"]:
+            if chunk == 0:
+                outputs[sid] += 1
+                if outputs[sid] >= total[sid]:
+                    ready.discard(sid)
+            else:
+                left[sid] -= chunk
+                if left[sid] == 0:
+                    ready.add(sid)
+    times = [e["time"] for e in clock.events]
+    span = max(times) - run["t0"] if times else None
+    return dict(
+        opportunities=opportunities, omissions=omitted,
+        batches_with_omission=batches_with,
+        omission_share_by_class={c: o / n for c, (n, o)
+                                 in sorted(by_class.items())},
+        output_tokens=len(times), span_seconds=span,
+        output_tokens_per_second=len(times) / span if span else None)
+
+
 def ttft_by_arrival_quarter(rows, cutoff):
     """Split the requests into four arrival-order groups of near-equal size
     (stability check: TTFT should not grow through the run). Each group
@@ -673,6 +843,11 @@ def analyze_run(run, config):
         decisions=len(run["steps"]), empty_decisions=len(run["steps"]) - n,
         latency_by_class=latency["by_class"],
         tail=tail_metrics(rows, run["cutoff"]),
+        tail_by_class={c: tail_metrics([r for r in rows
+                                        if r["slo_class"] == c],
+                                       run["cutoff"])
+                       for c in sorted({r["slo_class"] for r in rows})},
+        decode_service=decode_service(run),
         watermark_blocks=_stats([s.get("watermark_blocks")
                                  for s in run["steps"]]),
         events_after_cutoff=len(latency["events_after_cutoff"]),
@@ -787,6 +962,18 @@ def engine_args(config, model_path, metrics_dir, max_model_len=MAX_MODEL_LEN):
             fcfs=config["fcfs"],
             enable_dynamic_chunking_schedule=config[
                 "enable_dynamic_chunking_schedule"], **common)
+    if config["policy"] == "slai":
+        # Every request carries its own gap target. The default is used only
+        # by a request without one, which this driver never submits.
+        return EngineArgs(
+            scheduler_type="slai_scheduler",
+            token_budget=config["chunk_size"], fcfs=config["slai_fcfs"],
+            fixed_offset=True,
+            below_memory_limit_offset=config["slai_offset"],
+            above_memory_limit_offset=config["slai_offset"],
+            memory_limit=0.96, user_priority=False,
+            time_between_tokens=1.0,
+            limit_total_decodes=config["max_num_seqs"], **common)
     return EngineArgs(
         scheduler_type="lp", lp_b_max=config["b_max"],
         lp_c_max=config["c_max"], lp_s_max=config["s_max"],
@@ -807,6 +994,21 @@ def cpu_configs(config, tmp, max_model_len=MAX_MODEL_LEN):
                            return_value=model_config):
         return engine_args(config, Path(tmp) / "model", Path(tmp) / "metrics",
                            max_model_len).create_engine_configs()
+
+
+class _DiscardingSeries:
+    def __getitem__(self, name):
+        return self
+
+    def put(self, *args):
+        pass
+
+
+class _CpuMetrics(pilot._NullMetrics):
+    """The engine also records queue sizes for a scheduler that reports them
+    (native SLAI), through an indexed time series."""
+
+    completion_metrics_time_series = _DiscardingSeries()
 
 
 def build_cpu_engine(config, num_gpu_blocks, max_model_len=MAX_MODEL_LEN,
@@ -847,7 +1049,7 @@ def build_cpu_engine(config, num_gpu_blocks, max_model_len=MAX_MODEL_LEN,
             self.tokenizer = mock.Mock(eos_token_id=2)
             self.seq_manager = _NoTextSequenceManager()
             self.seq_counter = Counter()
-            self.metrics_store = pilot._NullMetrics()
+            self.metrics_store = _CpuMetrics()
             self.scheduler = SchedulerRegistry.get(
                 self.scheduler_config.type, self.scheduler_config,
                 self.cache_config)
@@ -911,6 +1113,20 @@ def worker_state_of(engine):
 # ---------------------------------------------------------------------------
 
 
+def target_group(text):
+    name, share, ttft, tbt = text.split(":")
+    return (name, float(share), float(ttft), float(tbt))
+
+
+def with_targets(args, workload):
+    """The workload with per-request targets, if any were requested."""
+    if args.target_group or args.ttft_range or args.tbt_range:
+        return assign_targets(workload, groups=args.target_group,
+                              ttft_range=args.ttft_range,
+                              tbt_range=args.tbt_range)
+    return workload
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("--policy", required=True, choices=POLICIES)
@@ -936,10 +1152,19 @@ def parse_args(argv=None):
     p.add_argument("--num-gpu-blocks", type=int,
                    help="GPU: initialize this many cache blocks instead of "
                    "the profiled capacity (cache-pressure diagnostic)")
-    p.add_argument("--ttft-target", type=float, required=True,
-                   help="seconds")
-    p.add_argument("--tbt-target", type=float, required=True,
-                   help="seconds")
+    p.add_argument("--slo-policy", type=json.loads,
+                   help="LP: JSON settings of slo_coefficients.SloPolicy")
+    p.add_argument("--slai-offset", type=float,
+                   help="SLAI: fixed offset in mean batch durations")
+    p.add_argument("--slai-fcfs", action="store_true",
+                   help="SLAI: first-come first-served admission (default: "
+                   "shortest prompt first)")
+    p.add_argument("--ttft-target", type=float, help="seconds")
+    p.add_argument("--tbt-target", type=float, help="seconds")
+    p.add_argument("--target-group", action="append", type=target_group,
+                   help="NAME:SHARE:TTFT:TBT (repeat; shares sum to 1)")
+    p.add_argument("--ttft-range", type=float, nargs=2)
+    p.add_argument("--tbt-range", type=float, nargs=2)
     p.add_argument("--seed", type=int, required=True)
     arrivals = p.add_mutually_exclusive_group(required=True)
     arrivals.add_argument("--rate", type=float, help="Poisson requests/s")
@@ -973,6 +1198,12 @@ def main(argv=None):
     parser, args = parse_args(argv)
     if not args.cpu and not args.model_path:
         parser.error("--model-path is required without --cpu")
+    common_targets = args.ttft_target is not None and (
+        args.tbt_target is not None)
+    varied = bool(args.target_group or (args.ttft_range and args.tbt_range))
+    if common_targets == varied:
+        parser.error("give --ttft-target and --tbt-target, or per-request "
+                     "targets")
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     if (out_dir / "summary.json").exists():
@@ -993,14 +1224,17 @@ def main(argv=None):
             discard_penalty_per_token=args.discard_penalty_per_token,
             age_order_step=args.age_order_step,
             reserve_blocks_per_resident=args.reserve_blocks_per_resident,
-            validation_reuse=not args.no_validation_reuse)
+            validation_reuse=not args.no_validation_reuse,
+            slo_policy=args.slo_policy, slai_offset=args.slai_offset,
+            slai_fcfs=args.slai_fcfs if args.policy == "slai" else None)
         targets = (args.ttft_target, args.tbt_target)
-        check(all(t > 0 for t in targets), "targets must be positive")
+        check(varied or all(t > 0 for t in targets),
+              "targets must be positive")
         gen = dict(num_requests=args.num_requests, rate=args.rate,
                    interval=args.interval,
                    prompt_range=tuple(args.prompt_range),
                    output_range=tuple(args.output_range))
-        workload = make_workload(seed=args.seed, **gen)
+        workload = with_targets(args, make_workload(seed=args.seed, **gen))
         check(max(r["prompt_len"] + r["max_tokens"]
                   for r in workload["requests"]) <= MAX_MODEL_LEN,
               f"a request exceeds max_model_len {MAX_MODEL_LEN}")
@@ -1052,9 +1286,9 @@ def main(argv=None):
                 .watermark_blocks)
             worker_state = functools.partial(worker_state_of, engine)
         if args.warmup_requests:
-            warm = make_workload(seed=args.seed + WARMUP_SEED_OFFSET,
-                                 **dict(gen,
-                                        num_requests=args.warmup_requests))
+            warm = with_targets(args, make_workload(
+                seed=args.seed + WARMUP_SEED_OFFSET,
+                **dict(gen, num_requests=args.warmup_requests)))
             warm_run = run_workload(engine, config, warm, targets,
                                     label="warmup",
                                     drain_seconds=args.drain_seconds,

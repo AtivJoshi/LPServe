@@ -66,9 +66,10 @@ SMALL = dict(num_requests=12, interval=0.002, prompt_range=(8, 40),
 
 
 def _small_config(policy, q=1.0):
+    slai = dict(slai_offset=2.0, slai_fcfs=True) if policy == "slai" else {}
     return fls.policy_config(policy, chunk_size=32, max_num_seqs=8,
                              prompt_tokens_per_decode=(
-                                 q if policy == "lp" else None))
+                                 q if policy == "lp" else None), **slai)
 
 
 class WorkloadTest(unittest.TestCase):
@@ -601,7 +602,7 @@ class OldestFirstAndReserveTest(unittest.TestCase):
         return engine, run, a
 
     def test_reserve_sets_the_shared_watermark_for_both_policies(self):
-        for policy in fls.POLICIES:
+        for policy in ("sarathi", "lp"):
             base = dict(chunk_size=32, max_num_seqs=8)
             if policy == "lp":
                 base.update(prompt_tokens_per_decode=32,

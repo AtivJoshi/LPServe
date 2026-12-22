@@ -19,6 +19,9 @@ The [direct integer scheduling research milestones](plans/direct_integer_schedul
 record the proposed next-stage sequence for coefficient policies, solver-free
 batch construction, optional dual prices, incremental state capture, and
 live evaluation (2026-12-22, `0a35c0c`).
+[Milestone 1](plans/direct_scheduling_milestone_1_coefficient_policies.md#experiment-record)
+is in progress. A provisional SLAI-like policy has CPU same-state and replay
+evidence. Its GPU comparisons have not been run (2026-12-22).
 
 ## Implemented
 
