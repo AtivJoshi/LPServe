@@ -23,8 +23,9 @@ live evaluation (2026-12-22, `0a35c0c`).
 has a provisional SLAI-like policy with same-state evidence and a matched GPU
 evaluation on one A16 with ample cache (job 3536064, `0c739b8`). It missed
 fewer first-token targets than native Sarathi and SLAI, with a similar or
-longer tail and 4–7% lower output rate than Sarathi. A GPU cache-pressure
-diagnostic is queued (2026-12-22).
+longer tail and 4–7% lower output rate than Sarathi. It did poorly in a
+cache-pressure diagnostic (job 3547740). User acceptance is pending
+(2026-12-22).
 
 ## Implemented
 

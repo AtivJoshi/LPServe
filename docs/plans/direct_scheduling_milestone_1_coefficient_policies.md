@@ -173,10 +173,11 @@ Milestone 2.
 
 ## Experiment record
 
-**Status on 2026-12-22: the CPU stage, GPU calibration, and matched GPU
-evaluation are complete. A GPU cache-pressure diagnostic (job 3547740) is
-queued.** The first session ran on the Mac without GPU access. The user then
-authorized Unity access, and the GPU stages ran as Slurm job 3536064.
+**Status on 2026-12-22: all planned work is complete and awaits user
+acceptance.** This covers the CPU stage, GPU calibration, the matched GPU
+evaluation, and a GPU cache-pressure diagnostic. The first session ran on the Mac without GPU access. The user then
+authorized Unity access, and the GPU stages ran as Slurm jobs 3536064 and
+3547740.
 [GPU results](#gpu-calibration-and-evaluation) are the service evidence. The
 replay sections before them are guidance that was used to choose candidates.
 
@@ -339,7 +340,7 @@ target. ([full tables](../../validation_output/coefficient_policy_study/20261222
 - Output rate was 2–3% below SLAI and 3–6% below Sarathi. Planning time and
   finishing relaxed streams later both contribute.
 
-### Cache pressure diagnostic (900 blocks)
+### Cache pressure in the replay (900 blocks, offset 2.25)
 
 [Replay, seeds 201 and 202](../../validation_output/coefficient_policy_study/20261222/pressure/frozen_900_blocks.txt).
 The proposed policy kept a low median TTFT (0.36 s against 3.08 s for
@@ -432,6 +433,31 @@ stalls is not established. They recur at similar decisions, and full Python
 garbage collections happen at similar points in the replay
 ([probe](../../validation_output/coefficient_policy_study/20261222/gpu/gc_probe.py)), so that is a plausible cause.
 
+### GPU cache-pressure diagnostic (900 blocks)
+
+Job 3547740 ran [coefficient_policy_pressure.sbatch](../../scripts/coefficient_policy_pressure.sbatch)
+at commit `0c739b8` on `gpu052` (one A16) in 21 minutes. The cache was cut to
+900 blocks and evictions were allowed. The load was the two-group one at
+5.5/s, with seeds 201 and 202. All 12 runs passed and drained, every evicted
+request resumed, and no output count was wrong.
+([tables](../../validation_output/coefficient_policy_study/20261222/gpu_pressure/pressure.txt), [per-run summaries](../../validation_output/coefficient_policy_study/20261222/gpu_pressure/runs.tar.gz))
+
+| Arm | TTFT miss | p50 | p99 | Evictions | Prompt tokens redone | Output tokens/s |
+| --- | --- | --- | --- | --- | --- | --- |
+| Sarathi | 77.2% | 2.71 s | 6.5 s | 41 | 17,145 | 708 |
+| SLAI, tuned | 41.2% | 0.31 s | 27.4 s | 41 | 19,900 | 672 |
+| Sarathi-like PH1 | 74.2% | 2.33 s | 9.8 s | 2 | 1,829 | 664 |
+| Proposed | 51.0% | 0.43 s | 30.0 s | 66 | 50,400 | 603 |
+| Proposed, oldest first | 62.3% | 0.82 s | 24.5 s | 100 | 79,163 | 577 |
+| Proposed with reserve | 47.0% | 0.33 s | 34.4 s | 4 | 3,263 | 636 |
+
+The proposed policy is not suited to this case. It evicts some requests up to
+7 times (9 with oldest first), redoes the most prompt work, and has a long
+tail. Tuned SLAI has fewer misses and a higher output rate, but a similar
+tail. A reserve of 1 block per resident removes most evictions and lowers the
+miss rate to 47.0%, and leaves the tail. This is two seeds and one load, and
+no setting was tuned for it. F02 stays OPEN.
+
 ### Autonomous decisions
 
 - Built the replay while the GPU was out of reach, and kept its results
@@ -441,6 +467,8 @@ garbage collections happen at similar points in the replay
 - Passed each request's TBT to the engine for every scheduler. A CPU test
   checks that native SLAI's threshold uses it.
 - Repeated the same-state comparison after GPU calibration changed the offset.
+- Ran the pressure diagnostic as a separate short job on another node, so it
+  could not disturb the matched comparison.
 - Used the full token budget and resident limit for SLAI's decode limit, and
   its fixed-offset mode, so all arms share the same limits.
 - Ran TTFT targets as a measure and one tested prefill order, not as an extra
@@ -454,7 +482,8 @@ benefit is the share of requests that get their first token in time, not a
 shorter tail or higher output rate. Use
 oldest-first order when tail TTFT matters more than the miss rate. Keep the
 Uniform and Sarathi-like settings above as the frozen controls. Do not use
-the proposed policy under cache pressure on the current evidence.
+the proposed policy under cache pressure. If it must run there, add the
+reserve of 1 block per resident, which was only tested as a diagnostic.
 
 Limits of this evidence: one model, one GPU type, one node, synthetic prompts
 and outputs, 200 requests per run, and three seeds. The stall cause is open.
