@@ -173,15 +173,14 @@ Milestone 2.
 
 ## Experiment record
 
-**Status on 2026-12-22: the CPU stage is complete. No GPU run has been made,
-so Milestone 1 is still open.** The assignment said the session was on an
-allocated Unity GPU node. It was on the Mac (`atmac.local`, macOS arm64, no
-Slurm, no CUDA). SSH, new allocations, and job submission were ruled out, so
-the GPU stages are prepared and wait for a session on a node
-([commands](#gpu-stages-not-run)). Service numbers below come from a CPU
-replay and are guidance, not GPU evidence.
+**Status on 2026-12-22: the CPU stage, GPU calibration, and matched GPU
+evaluation are complete. A GPU cache-pressure diagnostic (job 3547740) is
+queued.** The first session ran on the Mac without GPU access. The user then
+authorized Unity access, and the GPU stages ran as Slurm job 3536064.
+[GPU results](#gpu-calibration-and-evaluation) are the service evidence. The
+replay sections before them are guidance that was used to choose candidates.
 
-Tested code: base `ac03fd7` plus the files hashed in
+CPU-stage code: base `ac03fd7` plus the files hashed in
 [provenance.txt](../../validation_output/coefficient_policy_study/20261222/provenance.txt),
 Python 3.10 in `.venv`. All 17 CPU test modules pass (341 tests). The runner
 excludes the two modules that need CUDA.
@@ -189,13 +188,14 @@ excludes the two modules that need CUDA.
 ### Provisional policy
 
 `K = min(b_max, c_max)` = 256. All rewards are provisional inputs (D-01 to
-D-07 stay OPEN). Code: [slo_coefficients.py](../../scripts/slo_coefficients.py).
+D-07 stay OPEN). GPU calibration moved the offset from the replay's 2.25 to
+2.5. Code: [slo_coefficients.py](../../scripts/slo_coefficients.py).
 For a stream with gap target `T`, last verified output `l`, and slack
 `s = l + T - t`:
 
 | Term | Value |
 | --- | --- |
-| Decode, critical: `s <= 2.25 * d` | `1` |
+| Decode, critical: `s <= 2.5 * d` | `1` |
 | Decode, noncritical | `0.75 / K` |
 | Decode that delivers the first visible token | `1` |
 | Prompt token | `(1 + rank / (16 n)) / K`, rank `n - 1` for the most preferred of `n` prefills, 0 for the least |
@@ -300,8 +300,11 @@ The LP source used the graded rule with offset 2.5 and oldest-first order.
   got 110 prompt tokens. The ILP admitted another and got 181.
 - Every native plan was legal in the ILP. Under the frozen policy with ample
   cache, SLAI's plans score 98.5% of the optimum on average.
+- **Repeated at offset 2.5** on the same states: ample cache again had no loss
+  in 265 states, and tight cache lost objective in 62 of 349, at most 12%
+  ([table](../../validation_output/coefficient_policy_study/20261222/same_state_offset_2.5/table.txt)).
 
-### Calibration and frozen replay evaluation
+### Replay calibration and evaluation (offset 2.25)
 
 Rule, set before the calibration seeds were run: gap misses at most 0.1% in
 every class and workload; then the lowest mean TTFT miss rate; among arms
@@ -345,38 +348,99 @@ prompt first behaved alike (32 s, 47 evictions). The reserve cut evictions to
 2 and left the long tail. Long prompts wait behind short ones, so this policy
 is not recommended under cache pressure. F02 stays OPEN.
 
-### GPU stages, not run
+### GPU calibration and evaluation
 
-[coefficient_policy_gpu.sh](../../scripts/coefficient_policy_gpu.sh) runs on an
-allocated node with the existing environment and uses no `srun`, `sbatch`, or
-SSH. Its stages were rehearsed on the Mac with stubbed CPU runs (99 of 99
-exited 0). The rehearsal exposed two script errors, now fixed.
+Job 3536064 ran [coefficient_policy.sbatch](../../scripts/coefficient_policy.sbatch)
+at clean commit `0c739b8` on `gpu051`: one NVIDIA A16, Python 3.10.8, PyTorch
+2.3.0+cu121, TinyLlama-1.1B, profiled cache of 15,581 blocks. It waited
+5 h 53 min and ran 2 h 36 min. All 99 runs passed their checks (5 smoke, 40
+calibration, 54 evaluation), every request finished, and there were no
+evictions. ([commands](../../validation_output/coefficient_policy_study/20261222/gpu/commands.txt), [exit codes](../../validation_output/coefficient_policy_study/20261222/gpu/exit-codes.txt),
+[environment](../../validation_output/coefficient_policy_study/20261222/gpu/runtime.txt), [per-run summaries](../../validation_output/coefficient_policy_study/20261222/gpu/runs.tar.gz))
 
-```bash
-bash scripts/coefficient_policy_gpu.sh smoke benchmark_output/coefficient_policy
-```
+Slurm lists the job as `FAILED`. The cleanup step of the wrapper searched a
+`failed/` directory that exists only after a failed run. This happened after
+all stages had passed and the results were written. The wrapper is fixed.
 
-```bash
-bash scripts/coefficient_policy_gpu.sh calibrate benchmark_output/coefficient_policy
-```
+**Calibration** (seeds 3 and 4, two workloads, same rule as the replay):
 
-```bash
-bash scripts/coefficient_policy_gpu.sh evaluate benchmark_output/coefficient_policy
-```
+| Arm | Mean TTFT miss | Mean p99 | Worst class gap miss |
+| --- | --- | --- | --- |
+| Offset 2.25, fewest left | 9.9% | 0.72 s | 0.104%, rejected |
+| **Offset 2.5, fewest left** | **9.6%** | 0.76 s | 0 |
+| Offset 3, fewest left | 10.6% | 0.77 s | 0 |
+| Offset 2.25, oldest first | 11.1% | 0.61 s | 0.112%, rejected |
+| Offset 2.5, oldest first | 11.8% | 0.62 s | 0 |
+| Offset 3, oldest first | 12.9% | 0.63 s | 0 |
+| SLAI 4, FCFS / shortest first | 16.3% / 15.4% | 0.84 / 0.79 s | 1.3%, rejected |
+| SLAI 5, FCFS | 16.5% | 0.81 s | 0.086% |
+| **SLAI 5, shortest first** | **15.6%** | 0.80 s | 0.086% |
 
-The smoke makes 5 short runs. Calibration makes 40 runs (seeds 3 and 4) and
-reapplies the rule to offsets 2.25, 2.5, and 3 and to SLAI. Real timing noise
-may favor a larger offset. Evaluation makes 54 runs (seeds 201–203) with the
-arms chosen by calibration. At about 100 s a run, allow roughly 3 hours.
+**Frozen evaluation** (seeds 201–203, 600 requests per cell). These seeds were
+also used in the replay evaluation, but never to choose a setting. Each cell
+is TTFT miss rate, TTFT p99, and output rate relative to Sarathi
+([tables](../../validation_output/coefficient_policy_study/20261222/gpu/evaluation.txt)):
+
+| Arm | Two-group, 5.5/s | Varied, 6.5/s | Decode-heavy, 4.5/s |
+| --- | --- | --- | --- |
+| Sarathi | 20.0%, 0.92 s | 43.8%, 1.86 s | 8.2%, 0.44 s |
+| SLAI, tuned | 24.0%, 0.94 s, -1.1% | 32.0%, 1.35 s, -2.0% | 7.0%, 0.50 s, -0.9% |
+| Uniform PH1 | 31.0%, 2.02 s, -2.5% | 52.5%, 5.89 s, -4.1% | 14.2%, 0.84 s, -2.9% |
+| Sarathi-like PH1 | 34.0%, 1.37 s, -2.5% | 55.2%, 2.78 s, -4.1% | 15.2%, 0.75 s, -2.9% |
+| **Proposed** | **10.7%, 1.12 s, -3.6%** | **22.3%, 1.95 s, -6.8%** | **5.7%, 0.48 s, -3.7%** |
+| Proposed, oldest first | 19.8%, 0.90 s, -3.6% | 33.8%, 1.27 s, -6.9% | 5.2%, 0.37 s, -4.0% |
+
+- The proposed policy missed fewer first tokens than Sarathi and native SLAI
+  in each of the 9 workload and seed pairs. It was above the oldest-first
+  variant on decode-heavy only (5.7% against 5.2%).
+- Its tail is not better. TTFT p99 is above Sarathi's on all three workloads
+  and above SLAI's on two, because long prompts wait behind short ones. The
+  oldest-first variant has the lowest p99 on all three, but on the two-group
+  load its miss rate only equals Sarathi's.
+- In the two-group load, tight streams missed 12.6% of first tokens against
+  9.3% under SLAI, and relaxed streams 8.7% against 38.8%. SLAI also defers
+  the first visible token of relaxed streams. The proposed policy does not.
+- Both PH1 controls are worse than native Sarathi. The uniform and
+  Sarathi-like rewards defer no decode, so they pay for planning without
+  using spare time.
+- Planning took 3.2–4.2 ms per decision on average and at most 8.2 ms, with
+  up to 128 residents allowed. Native schedulers took 0.1–0.2 ms.
+- The replay ranked the arms well, but was optimistic for the proposed policy
+  on varied targets (17.5% against 22.3%, at slightly different offsets) and
+  could not show the timing noise that decided the offset.
+
+**Late tokens need care.** The tables show late gaps for every arm, including
+those that never defer a decode. Decision traces show why: some runs contain
+one or two engine steps of 0.17–0.26 s where about 0.03 s is normal. Native
+arms had one in the first seconds of most runs, and all arms had one near
+35–45 s in the decode-heavy runs. Planning took at most 6 ms of these steps.
+([per run](../../validation_output/coefficient_policy_study/20261222/gpu/stalls.jsonl), [script](../../validation_output/coefficient_policy_study/20261222/gpu/stall_attribution.py))
+
+| Late gaps in 9 evaluation runs | During a stall | Outside |
+| --- | --- | --- |
+| Sarathi | 138 | 0 |
+| SLAI, tuned | 152 | 0 |
+| Uniform PH1 | 85 | 0 |
+| Sarathi-like PH1 | 85 | 0 |
+| Proposed | 98 | 4 |
+| Proposed, oldest first | 92 | 3 |
+
+So the late-token rates do not separate the policies, and the lower rate of
+the LP arms on two workloads is not a policy benefit. Outside stalls only the
+proposed policy was late, in 4 gaps out of about 349,000. The cause of the
+stalls is not established. They recur at similar decisions, and full Python
+garbage collections happen at similar points in the replay
+([probe](../../validation_output/coefficient_policy_study/20261222/gpu/gc_probe.py)), so that is a plausible cause.
 
 ### Autonomous decisions
 
-- Built the replay, since the GPU was out of reach, and kept its results
+- Built the replay while the GPU was out of reach, and kept its results
   separate from GPU evidence.
 - Kept the policy in the study driver. The production mapper, solver,
   extraction, and executor are unchanged.
 - Passed each request's TBT to the engine for every scheduler. A CPU test
   checks that native SLAI's threshold uses it.
+- Repeated the same-state comparison after GPU calibration changed the offset.
 - Used the full token budget and resident limit for SLAI's decode limit, and
   its fixed-offset mode, so all arms share the same limits.
 - Ran TTFT targets as a measure and one tested prefill order, not as an extra
@@ -384,13 +448,17 @@ arms chosen by calibration. At about 100 s a run, allow roughly 3 hours.
 
 ### Recommendation and remaining gaps
 
-Use the proposed policy above as the provisional SLAI-like policy for ample
-cache, with oldest-first order as the alternative when tail TTFT matters more
-than the miss rate. Treat offset 2.25 as provisional until GPU calibration.
+Use the proposed policy above, with offset 2.5, as the provisional SLAI-like
+policy for ample cache. Its
+benefit is the share of requests that get their first token in time, not a
+shorter tail or higher output rate. Use
+oldest-first order when tail TTFT matters more than the miss rate. Keep the
+Uniform and Sarathi-like settings above as the frozen controls. Do not use
+the proposed policy under cache pressure on the current evidence.
 
-Still needed to complete the milestone: the GPU smoke, calibration, and
-matched evaluation. Also unverified: scheduler time with up to 128 residents
-on the GPU node, and service under real cache pressure.
+Limits of this evidence: one model, one GPU type, one node, synthetic prompts
+and outputs, 200 requests per run, and three seeds. The stall cause is open.
+F02, Q11, and D-01 to D-07 stay OPEN.
 
 ### CPU commands
 

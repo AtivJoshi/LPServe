@@ -43,7 +43,7 @@ POLICIES = {
     "critical_graded": slo.SloPolicy(**CRITICAL),
     "critical_two_level": slo.SloPolicy(**CRITICAL, graded=False),
     "frozen": slo.SloPolicy("critical", batch_estimate="prefill",
-                            offset=2.25, graded=False,
+                            offset=2.5, graded=False,
                             prefill_order="remaining"),
     "critical_remaining": slo.SloPolicy(**CRITICAL,
                                         prefill_order="remaining"),

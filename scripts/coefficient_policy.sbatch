@@ -26,8 +26,11 @@ collect() {  # compact evidence, also after a failure
         [[ -f "$f" ]] && cp "$f" "$run_dir/summary/"
     done
     if [[ -d "$out/runs" ]]; then
-        (cd "$out" && find runs failed -name summary.json -o -name per_request.json \
-            2>/dev/null | sort | tar -czf "$run_dir/summary/runs.tar.gz" -T -)
+        # failed/ exists only after a failed run; naming it when absent made
+        # find, and so the whole job, exit 1 (job 3536064).
+        (cd "$out" && mkdir -p failed \
+            && find runs failed -name summary.json -o -name per_request.json \
+            | sort | tar -czf "$run_dir/summary/runs.tar.gz" -T -)
     fi
     return 0
 }
