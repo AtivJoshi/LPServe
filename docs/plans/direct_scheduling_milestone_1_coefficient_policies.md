@@ -173,8 +173,9 @@ Milestone 2.
 
 ## Experiment record
 
-**Status on 2026-12-22: all planned work is complete and awaits user
-acceptance.** This covers the CPU stage, GPU calibration, the matched GPU
+**Status: complete. The user accepted Milestone 1 on 2026-12-22, at `7dd9a6e`.**
+Acceptance covers the provisional policy, the frozen controls, and the
+evidence below. It does not settle any OPEN decision. This covers the CPU stage, GPU calibration, the matched GPU
 evaluation, and a GPU cache-pressure diagnostic. The first session ran on the Mac without GPU access. The user then
 authorized Unity access, and the GPU stages ran as Slurm jobs 3536064 and
 3547740.

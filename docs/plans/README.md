@@ -2,7 +2,7 @@
 
 | Topic | Date and revision | Status and when to consult |
 | --- | --- | --- |
-| [Milestone 1 — Preliminary coefficient policies](direct_scheduling_milestone_1_coefficient_policies.md) | 2026-12-22, `40c97a4` | Policy frozen and evaluated on the GPU with ample cache (job 3536064). Weak under cache pressure (job 3547740). Awaiting user acceptance. |
+| [Milestone 1 — Preliminary coefficient policies](direct_scheduling_milestone_1_coefficient_policies.md) | 2026-12-22, `40c97a4` | Policy frozen and evaluated on the GPU with ample cache (job 3536064). Weak under cache pressure (job 3547740). Accepted by the user on 2026-12-22. |
 | [Direct integer scheduling research milestones](direct_integer_scheduling_milestones.md) | 2026-12-22, `0a35c0c` | Proposed next-stage sequence. Covers coefficient policies, direct batch construction, token redistribution, admission and eviction, optional dual prices, state capture, and live evaluation. |
 | [Fixed-load service study](fixed_load_service_milestone.md) | Results through 2026-12-08, `2adbe1d` | Study record for the Sarathi-like policy, exact-ILP comparisons, and planning-time experiments. |
 | [PH1 soft-SLO study](ph1_soft_slo_milestone.md) | 2026-11-03, `bcd6c93` | Agreed active plan. Use it for the service targets, pilot scope, and planned native-baseline comparisons. |
