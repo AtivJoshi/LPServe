@@ -26,6 +26,10 @@ provides the SLAI-style mixed-target and Sarathi-style common-target goals.
 
 ## Milestone 1 — Establish preliminary coefficient policies
 
+The [dedicated Milestone 1 plan](direct_scheduling_milestone_1_coefficient_policies.md)
+sets out the SLAI-like policy investigation, comparison arms, and expected
+evidence.
+
 - Reuse the existing Sarathi-like study configuration as one provisional
   comparison point and establish a simple SLAI-like policy for requests with
   different service targets. Include a uniform-coefficient control.
