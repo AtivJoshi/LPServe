@@ -15,6 +15,11 @@ integer linear program (ILP) and selects whole actions. The agreed plan starts
 with timing-aware coefficients and measurements, then calls for comparisons
 with native LPServe baselines. The broader comparisons remain planned.
 
+The [direct integer scheduling research milestones](plans/direct_integer_scheduling_milestones.md)
+record the proposed next-stage sequence for coefficient policies, solver-free
+batch construction, optional dual prices, incremental state capture, and
+live evaluation (2026-12-22, `0a35c0c`).
+
 ## Implemented
 
 - The synchronous single-stage LP scheduler connects the corrected ILP and
